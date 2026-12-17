@@ -1,0 +1,72 @@
+name: Oracle A1 capacity retry (Mumbai)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '*/5 * * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oracle-a1-mumbai-provisioner
+  cancel-in-progress: false
+
+jobs:
+  provision:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install OCI SDK
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
+
+      - name: Configure OCI API signing key
+        shell: bash
+        env:
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_KEY_PASSPHRASE: ${{ secrets.OCI_KEY_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          : "${OCI_USER_OCID:?Add GitHub secret OCI_USER_OCID}"
+          : "${OCI_FINGERPRINT:?Add GitHub secret OCI_FINGERPRINT}"
+          : "${OCI_TENANCY_OCID:?Add GitHub secret OCI_TENANCY_OCID}"
+          : "${OCI_PRIVATE_KEY:?Add GitHub secret OCI_PRIVATE_KEY (full PEM contents)}"
+          mkdir -p "$HOME/.oci"
+          chmod 700 "$HOME/.oci"
+          printf '%s\n' "$OCI_PRIVATE_KEY" > "$HOME/.oci/oci_api_key.pem"
+          chmod 600 "$HOME/.oci/oci_api_key.pem"
+          {
+            printf '[DEFAULT]\n'
+            printf 'user=%s\n' "$OCI_USER_OCID"
+            printf 'fingerprint=%s\n' "$OCI_FINGERPRINT"
+            printf 'tenancy=%s\n' "$OCI_TENANCY_OCID"
+            printf 'region=ap-mumbai-1\n'
+            printf 'key_file=%s\n' "$HOME/.oci/oci_api_key.pem"
+            if [ -n "${OCI_KEY_PASSPHRASE:-}" ]; then
+              printf 'pass_phrase=%s\n' "$OCI_KEY_PASSPHRASE"
+            fi
+          } > "$HOME/.oci/config"
+          chmod 600 "$HOME/.oci/config"
+
+      - name: Attempt one safe A1.Flex launch round
+        env:
+          RETRY_SUBNET_ID: ${{ secrets.RETRY_SUBNET_ID }}
+          RETRY_SSH_PUBLIC_KEY: ${{ secrets.RETRY_SSH_PUBLIC_KEY }}
+          OCI_IMAGE_ID: ${{ secrets.OCI_IMAGE_ID }}
+          RETRY_DISPLAY_NAME: oci-a1-free-server
+          RETRY_OCPUS: '2'
+          RETRY_MEMORY_GB: '12'
+          RETRY_BOOT_VOLUME_GB: '50'
+          RETRY_INTERVAL_SECONDS: '60'
+        run: python retry_launch.py --loop --max-runtime-seconds 180

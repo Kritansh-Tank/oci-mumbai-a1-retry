@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""Safely retry an Oracle Cloud Always Free A1.Flex launch in ap-mumbai-1.
+
+Default behaviour: one provisioning round (one request per discovered AD; OCI selects the fault domain).
+Use --loop for a local continuous retry loop. GitHub Actions uses --once on a
+schedule, so your laptop does not need to stay powered on.
+
+This tool never intentionally requests more than 2 OCPUs / 12 GB RAM and never
+uses the original repository's paid oversize-then-resize strategy.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import oci
+
+EXPECTED_REGION = "ap-mumbai-1"
+SHAPE = "VM.Standard.A1.Flex"
+MAX_OCPUS = 2.0  # This tenancy's known A1 quota.
+MAX_MEMORY_GB = 12.0  # This tenancy's known A1 quota.
+MAX_BOOT_VOLUME_GB = 200  # Conservative hard ceiling; default is 50 GB.
+MAX_BACKOFF_SECONDS = 900  # Cap exponential backoff for HTTP 429 rate limits.
+
+
+def load_dotenv(path: Path) -> None:
+    """Load simple KEY=value lines; real environment variables take precedence."""
+    if not path.exists():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip("\"'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+def env_required(name: str) -> str:
+    value = os.getenv(name, "").strip()
+    if not value or "YOUR_" in value or "REPLACE_WITH" in value or "<" in value:
+        raise ValueError(f"Set {name} in .env or the environment before running the script.")
+    return value
+
+
+def log(message: str) -> None:
+    stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+    print(f"[{stamp}] {message}", flush=True)
+
+
+def get_ssh_public_key() -> str:
+    """Read an SSH public key from a path or directly from an environment value."""
+    raw = os.getenv("RETRY_SSH_PUBLIC_KEY", "").strip()
+    key_path = os.getenv("RETRY_SSH_PUBKEY_PATH", "").strip()
+    if key_path:
+        path = Path(key_path).expanduser()
+        if not path.is_file():
+            raise ValueError(f"SSH public-key file does not exist: {path}")
+        raw = path.read_text(encoding="utf-8").strip()
+    if not raw:
+        raise ValueError("Set RETRY_SSH_PUBLIC_KEY or RETRY_SSH_PUBKEY_PATH.")
+    if not raw.startswith(("ssh-ed25519 ", "ssh-rsa ", "ecdsa-sha2-")):
+        raise ValueError("The SSH public key does not look like an OpenSSH public key.")
+    return raw
+
+
+def load_oci_config() -> dict[str, Any]:
+    config_path = os.path.expanduser(os.getenv("OCI_CONFIG_PATH", "~/.oci/config"))
+    profile = os.getenv("OCI_CONFIG_PROFILE", "DEFAULT")
+    config = oci.config.from_file(file_location=config_path, profile_name=profile)
+    oci.config.validate_config(config)
+    region = str(config.get("region", "")).lower()
+    if region != EXPECTED_REGION:
+        raise ValueError(
+            f"Your OCI profile region is {config.get('region')!r}; this adapted script is locked to "
+            f"{EXPECTED_REGION!r}. Update the 'region' line in {config_path}."
+        )
+    return config
+
+
+def discover_image(compute: Any, tenancy_id: str) -> Any:
+    """Use a user-supplied Mumbai image OCID, or discover current Ubuntu 24.04 A1 image."""
+    supplied_id = os.getenv("OCI_IMAGE_ID", "").strip()
+    if supplied_id:
+        image = compute.get_image(supplied_id).data
+        if image.lifecycle_state != "AVAILABLE":
+            raise ValueError(f"Configured image is not AVAILABLE (state={image.lifecycle_state}).")
+        log(f"Using configured image: {image.display_name} [{image.id}]")
+        return image
+
+    os_name = os.getenv("OCI_OS_NAME", "Canonical Ubuntu")
+    os_version = os.getenv("OCI_OS_VERSION", "24.04")
+    images = oci.pagination.list_call_get_all_results(
+        compute.list_images,
+        tenancy_id,
+        operating_system=os_name,
+        operating_system_version=os_version,
+        shape=SHAPE,
+        lifecycle_state="AVAILABLE",
+        sort_by="TIMECREATED",
+        sort_order="DESC",
+    ).data
+    if not images:
+        raise ValueError(
+            f"No AVAILABLE {os_name} {os_version} image compatible with {SHAPE} was returned "
+            f"in {EXPECTED_REGION}. Set OCI_IMAGE_ID to an ARM-compatible image OCID from the Mumbai Console."
+        )
+    image = images[0]
+    log(f"Auto-selected image: {image.display_name} [{image.id}]")
+    return image
+
+
+def active_a1_usage(compute: Any, tenancy_id: str) -> tuple[float, float, list[Any]]:
+    instances = oci.pagination.list_call_get_all_results(
+        compute.list_instances, tenancy_id
+    ).data
+    active_a1 = [
+        item for item in instances
+        if item.shape == SHAPE and item.lifecycle_state not in ("TERMINATED", "TERMINATING")
+    ]
+    used_cpu = 0.0
+    used_ram = 0.0
+    for item in active_a1:
+        shape_config = getattr(item, "shape_config", None)
+        if shape_config:
+            used_cpu += float(shape_config.ocpus or 0)
+            used_ram += float(shape_config.memory_in_gbs or 0)
+    return used_cpu, used_ram, active_a1
+
+
+def existing_named_instance(compute: Any, tenancy_id: str, display_name: str) -> Any | None:
+    instances = oci.pagination.list_call_get_all_results(
+        compute.list_instances, tenancy_id
+    ).data
+    for item in instances:
+        if item.display_name == display_name and item.lifecycle_state not in ("TERMINATED", "TERMINATING"):
+            return item
+    return None
+
+
+def get_public_ip(compute: Any, network: Any, tenancy_id: str, instance_id: str) -> str | None:
+    attachments = oci.pagination.list_call_get_all_results(
+        compute.list_vnic_attachments, tenancy_id, instance_id=instance_id
+    ).data
+    for attachment in attachments:
+        vnic = network.get_vnic(attachment.vnic_id).data
+        if vnic.public_ip:
+            return vnic.public_ip
+    return None
+
+
+def make_launch_details(
+    *, tenancy_id: str, ad: str, subnet_id: str,
+    image_id: str, ssh_public_key: str, display_name: str,
+    ocpus: float, memory_gb: float, boot_gb: int,
+) -> Any:
+    return oci.core.models.LaunchInstanceDetails(
+        compartment_id=tenancy_id,
+        availability_domain=ad,
+        # Intentionally omit fault_domain. OCI can pick the best available FD.
+        display_name=display_name,
+        shape=SHAPE,
+        shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
+            ocpus=ocpus,
+            memory_in_gbs=memory_gb,
+        ),
+        source_details=oci.core.models.InstanceSourceViaImageDetails(
+            source_type="image",
+            image_id=image_id,
+            boot_volume_size_in_gbs=boot_gb,
+        ),
+        create_vnic_details=oci.core.models.CreateVnicDetails(
+            subnet_id=subnet_id,
+            assign_public_ip=True,
+        ),
+        metadata={"ssh_authorized_keys": ssh_public_key},
+        freeform_tags={"purpose": "always-free-a1-capacity-retry", "managed-by": "oci-mumbai-a1-retry"},
+    )
+
+
+def validate_and_prepare() -> dict[str, Any]:
+    config = load_oci_config()
+    tenancy_id = config["tenancy"]
+    subnet_id = env_required("RETRY_SUBNET_ID")
+    ssh_public_key = get_ssh_public_key()
+    display_name = os.getenv("RETRY_DISPLAY_NAME", "oci-a1-free-server").strip()
+    if not display_name:
+        raise ValueError("RETRY_DISPLAY_NAME cannot be empty.")
+
+    ocpus = float(os.getenv("RETRY_OCPUS", str(MAX_OCPUS)))
+    memory_gb = float(os.getenv("RETRY_MEMORY_GB", str(MAX_MEMORY_GB)))
+    boot_gb = int(os.getenv("RETRY_BOOT_VOLUME_GB", "50"))
+    interval = int(os.getenv("RETRY_INTERVAL_SECONDS", "180"))
+
+    # Hard guardrails: this tool must never request resources above this tenancy's known free quota.
+    if ocpus <= 0 or ocpus > MAX_OCPUS:
+        raise ValueError(f"RETRY_OCPUS must be >0 and <= {MAX_OCPUS}; refusing any larger request.")
+    if memory_gb <= 0 or memory_gb > MAX_MEMORY_GB:
+        raise ValueError(f"RETRY_MEMORY_GB must be >0 and <= {MAX_MEMORY_GB}; refusing any larger request.")
+    if boot_gb <= 0 or boot_gb > MAX_BOOT_VOLUME_GB:
+        raise ValueError(f"RETRY_BOOT_VOLUME_GB must be >0 and <= {MAX_BOOT_VOLUME_GB}.")
+    if interval < 60:
+        raise ValueError("RETRY_INTERVAL_SECONDS must be at least 60 seconds to avoid excessive API calls.")
+
+    identity = oci.identity.IdentityClient(config)
+    compute = oci.core.ComputeClient(config)
+    network = oci.core.VirtualNetworkClient(config)
+
+    tenancy = identity.get_tenancy(tenancy_id).data
+    home_region_key = str(tenancy.home_region_key).upper()
+    log(f"Authenticated to tenancy: {tenancy.name}")
+    log(f"Configured API region: {config['region']}")
+    log(f"Tenancy home-region key: {home_region_key}")
+    # OCI returns a short home-region key (BOM for Mumbai), while the SDK
+    # config uses the region identifier (ap-mumbai-1). They are not identical.
+    if home_region_key != "BOM":
+        raise ValueError(
+            f"Tenancy home-region key is {home_region_key!r}, not 'BOM' (Mumbai). "
+            "Always Free compute is tied to the home region; refusing to launch elsewhere."
+        )
+
+    subnet = network.get_subnet(subnet_id).data
+    if subnet.lifecycle_state != "AVAILABLE":
+        raise ValueError(f"Subnet {subnet.display_name} is {subnet.lifecycle_state}, not AVAILABLE.")
+    log(f"Subnet OK: {subnet.display_name} [{subnet.id}] / {subnet.cidr_block}")
+
+    image = discover_image(compute, tenancy_id)
+    image_compat = oci.pagination.list_call_get_all_results(
+        compute.list_image_shape_compatibility_entries, image.id
+    ).data
+    if not any(entry.shape == SHAPE for entry in image_compat):
+        raise ValueError(f"Image {image.display_name} is not listed as compatible with {SHAPE}.")
+
+    availability_domains = oci.pagination.list_call_get_all_results(
+        identity.list_availability_domains, tenancy_id
+    ).data
+    if not availability_domains:
+        raise ValueError("OCI returned no availability domains for this tenancy.")
+
+    # Oracle's own troubleshooting guidance recommends omitting the fault domain
+    # so OCI can select the best available placement. Try each AD once per round.
+    placements = [ad.name for ad in availability_domains]
+    if not placements:
+        raise ValueError("OCI returned no availability domains; cannot select a placement.")
+
+    # Check for our named instance first. On later scheduled runs it may already
+    # consume the full A1 quota; that is success, not a reason to abort pre-flight.
+    already_exists = existing_named_instance(
+        compute, tenancy_id, display_name
+    )
+
+    # Check the A1 quota before attempting any new create operation.
+    if not already_exists:
+        used_cpu, used_ram, active_instances = active_a1_usage(compute, tenancy_id)
+        if used_cpu + ocpus > MAX_OCPUS or used_ram + memory_gb > MAX_MEMORY_GB:
+            names = ", ".join(f"{i.display_name} ({i.lifecycle_state})" for i in active_instances) or "none"
+            raise ValueError(
+                f"A1 quota guard: existing active usage is {used_cpu:g} OCPU / {used_ram:g} GB; "
+                f"requested {ocpus:g} / {memory_gb:g} would exceed this tenancy's {MAX_OCPUS:g} OCPU / "
+                f"{MAX_MEMORY_GB:g} GB limit. Active A1 instances: {names}."
+            )
+    else:
+        log(f"Existing target instance found during pre-flight: {already_exists.id} ({already_exists.lifecycle_state}).")
+
+    log(f"Discovered {len(availability_domains)} availability domain(s). Fault domain will be selected automatically by OCI.")
+    log(f"Requested size: {ocpus:g} OCPU / {memory_gb:g} GB RAM / {boot_gb} GB boot volume.")
+    log(f"Display name: {display_name}")
+    return {
+        "config": config,
+        "tenancy_id": tenancy_id,
+        "compute": compute,
+        "network": network,
+        "subnet_id": subnet_id,
+        "ssh_public_key": ssh_public_key,
+        "display_name": display_name,
+        "ocpus": ocpus,
+        "memory_gb": memory_gb,
+        "boot_gb": boot_gb,
+        "interval": interval,
+        "image": image,
+        "placements": placements,
+    }
+
+
+def one_round(ctx: dict[str, Any]) -> str:
+    compute = ctx["compute"]
+    tenancy_id = ctx["tenancy_id"]
+    display_name = ctx["display_name"]
+
+    existing = existing_named_instance(compute, tenancy_id, display_name)
+    if existing:
+        log(f"An instance named {display_name!r} already exists: {existing.id} ({existing.lifecycle_state}).")
+        if existing.lifecycle_state == "RUNNING":
+            ip = get_public_ip(compute, ctx["network"], tenancy_id, existing.id)
+            if ip:
+                log(f"Public IP: {ip}")
+                log(f"SSH: ssh -i <your-private-ssh-key> ubuntu@{ip}")
+        log("No new instance will be created; duplicate prevention is active.")
+        return "EXISTS"
+
+    image = ctx["image"]
+    for ad in ctx["placements"]:
+        log(f"Trying {SHAPE} in {ad} (fault domain: OCI automatic selection)...")
+        details = make_launch_details(
+            tenancy_id=tenancy_id,
+            ad=ad,
+            subnet_id=ctx["subnet_id"],
+            image_id=image.id,
+            ssh_public_key=ctx["ssh_public_key"],
+            display_name=display_name,
+            ocpus=ctx["ocpus"],
+            memory_gb=ctx["memory_gb"],
+            boot_gb=ctx["boot_gb"],
+        )
+        # One token per placement attempt protects against an ambiguous request retry.
+        retry_token = str(uuid.uuid4())
+        try:
+            response = compute.launch_instance(
+                details,
+                opc_retry_token=retry_token,
+                retry_strategy=oci.retry.NoneRetryStrategy(),
+            )
+            instance = response.data
+            log("SUCCESS: Oracle accepted the instance launch request.")
+            log(f"Instance OCID: {instance.id}")
+            log(f"Availability domain: {instance.availability_domain}")
+            log("Fault domain: selected automatically by OCI")
+            log(f"Lifecycle state: {instance.lifecycle_state}")
+            log("The instance may take a few minutes to reach RUNNING. Later scheduled runs will detect it and will not create duplicates.")
+            return "CREATED"
+        except oci.exceptions.ServiceError as exc:
+            message = str(exc.message or "")
+            code = str(exc.code or "")
+            if exc.status == 500 and "capacity" in message.lower():
+                log(f"No host capacity in availability domain {ad} with automatic fault-domain selection.")
+                continue
+            if exc.status == 429 or "TooManyRequests" in code:
+                log(f"OCI rate limit reached (429): {message}")
+                return "RATE_LIMITED"
+            log(f"Non-capacity OCI error [{exc.status} / {code}]: {message}")
+            return "ERROR"
+        except (oci.exceptions.ConnectTimeout, oci.exceptions.RequestException) as exc:
+            log(f"Network/timeout error during launch: {exc}")
+            log("The request outcome may be ambiguous. Stopping now; the next run checks for the named instance before creating another.")
+            return "RETRY_LATER"
+
+    log("No capacity found in any eligible availability domain during this round.")
+    return "NO_CAPACITY"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Retry Oracle Always Free A1.Flex provisioning in Mumbai.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="Validate OCI credentials, region, subnet, image, and quota; do not launch.")
+    mode.add_argument("--loop", action="store_true", help="Keep retrying locally until an instance is created or one already exists.")
+    parser.add_argument("--once", action="store_true", help="Run one placement round (default; used by GitHub Actions).")
+    parser.add_argument(
+        "--max-runtime-seconds",
+        type=int,
+        default=0,
+        help="Stop retry loop after this many seconds; 0 means unlimited.",
+    )
+    args = parser.parse_args()
+    if args.max_runtime_seconds < 0:
+        parser.error("--max-runtime-seconds cannot be negative")
+    if args.max_runtime_seconds and not args.loop:
+        parser.error("--max-runtime-seconds requires --loop")
+
+    load_dotenv(Path(__file__).resolve().with_name(".env"))
+    try:
+        ctx = validate_and_prepare()
+    except ValueError as exc:
+        log(f"CONFIGURATION ERROR: {exc}")
+        return 2
+    except oci.exceptions.ServiceError as exc:
+        log(f"OCI PRE-FLIGHT ERROR [{exc.status} / {exc.code}]: {exc.message}")
+        return 2
+    except Exception as exc:
+        log(f"PRE-FLIGHT ERROR: {type(exc).__name__}: {exc}")
+        return 2
+
+    if args.check:
+        log("Pre-flight checks passed. No instance was launched (--check).")
+        return 0
+
+    loop_started = time.monotonic()
+    rate_limit_streak = 0
+    while True:
+        result = one_round(ctx)
+        if result in ("CREATED", "EXISTS"):
+            return 0
+        if result == "ERROR":
+            return 1
+        if not args.loop:
+            if result == "RATE_LIMITED":
+                log("Stopping this run; try again on the next scheduled run or after the configured wait.")
+            # Capacity exhaustion and transient rate limiting are expected; the next scheduled run retries.
+            return 0
+        if result == "RATE_LIMITED":
+            rate_limit_streak += 1
+            base_sleep = min(
+                MAX_BACKOFF_SECONDS,
+                ctx["interval"] * (2 ** rate_limit_streak),
+            )
+        else:
+            rate_limit_streak = 0
+            base_sleep = ctx["interval"]
+        if args.max_runtime_seconds:
+            remaining = args.max_runtime_seconds - (
+                time.monotonic() - loop_started
+            )
+            if remaining <= 0:
+                log("Retry window elapsed. Stopping this run.")
+                return 0
+            sleep_seconds = min(base_sleep, max(1, int(remaining)))
+        else:
+            sleep_seconds = base_sleep
+        if result == "RATE_LIMITED":
+            log(f"Rate-limit exponential backoff (attempt {rate_limit_streak}): waiting {sleep_seconds} seconds before another attempt...")
+        else:
+            log(f"Waiting {sleep_seconds} seconds before another attempt...")
+        try:
+            time.sleep(sleep_seconds)
+        except KeyboardInterrupt:
+            log("Stopped by user.")
+            return 130
+        if (
+            args.max_runtime_seconds
+            and time.monotonic() - loop_started >= args.max_runtime_seconds
+        ):
+            log("Retry window elapsed. Stopping this run.")
+            return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,21 @@
+# Never commit credentials, private keys, or local configuration.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.ppk
+.oci/
+oci_api_key*
+oracle-immich
+id_rsa
+id_ed25519
+id_ecdsa
+
+# Runtime logs and Python artifacts.
+*.log
+__pycache__/
+*.py[cod]
+.venv/
+venv/
