@@ -122,8 +122,12 @@ Upload these project files to your GitHub repository (public or private). Under
 | `RETRY_SUBNET_ID` | Public subnet OCID from your Mumbai VCN |
 | `RETRY_SSH_PUBLIC_KEY` | Entire one-line contents of `oracle-immich.pub` |
 | `OCI_IMAGE_ID` | Optional. Leave unset/empty to auto-discover Ubuntu 24.04 ARM image |
+| `SMTP_USERNAME` | Gmail address used for SMTP notifications |
+| `SMTP_APP_PASSWORD` | 16-character Google App Password (never your regular Google password) |
+| `NOTIFY_TO_EMAIL` | Recipient email address for the VM-ready notification |
+| `NOTIFY_FROM_EMAIL` | Optional. Sender address; defaults to `SMTP_USERNAME` if omitted |
 
-Do not put any API private key or SSH private key in source files, commits, workflow YAML, or
+Do not put any API private key, SSH private key, or SMTP password in source files, commits, workflow YAML, or
 repository variables. GitHub Actions Secrets are used for credentials.
 
 The workflow runs every 5 minutes (retrying every 60 seconds for up to 180 seconds per run) and can also be started manually from
@@ -143,6 +147,37 @@ Connect from PowerShell using your private SSH key:
 ```powershell
 ssh -i "$env:USERPROFILE\.ssh\oracle-immich" ubuntu@<PUBLIC_IP>
 ```
+
+## 7. Email notifications & deduplication
+
+### How email notifications work
+- On each scheduled run, if the target instance (`oci-a1-free-server`) already exists, `retry_launch.py` checks its lifecycle state.
+- When the instance is `PROVISIONING` (for example right after launch is accepted), **no email is sent**. Subsequent 5-minute runs re-check the instance.
+- Once the instance reaches `RUNNING` and has an assigned public IPv4 address, the script sends one email over TLS/STARTTLS (`smtp.gmail.com:587` by default) containing the instance details, public IP, ready-to-copy SSH commands, and a link to the OCI Compute Console.
+- If `SMTP_USERNAME`, `SMTP_APP_PASSWORD`, or `NOTIFY_TO_EMAIL` is not configured, notification sending is skipped cleanly without interrupting provisioning.
+
+### Notification deduplication
+- After the email is sent successfully, the script updates the OCI instance's freeform tags via `ComputeClient.update_instance` to add `email-notification-sent=true`, preserving all existing freeform tags (`purpose`, `managed-by`, and any custom tags) without modifying metadata or other fields.
+- On all future scheduled runs, `retry_launch.py` sees `email-notification-sent=true` and skips sending another email.
+- If sending the email fails (for example due to an SMTP error), the tag is **not** set, so the next scheduled run automatically retries sending the email.
+
+### Creating a Google App Password (Gmail)
+1. Enable **2-Step Verification** on your Google Account (Google requires 2-Step Verification before App Passwords can be created).
+2. Open **Google Account → Security → 2-Step Verification → App passwords** (or search `App passwords` in Google Account settings).
+3. Enter a name such as `OCI Mumbai Provisioner` and click **Create**.
+4. Copy the generated 16-character App Password (spaces can be removed). Never use your regular Google Account password.
+
+### Adding SMTP secrets in GitHub
+In your repository, open **Settings → Secrets and variables → Actions → New repository secret** and add:
+- `SMTP_USERNAME`: your Gmail address
+- `SMTP_APP_PASSWORD`: the 16-character Google App Password
+- `NOTIFY_TO_EMAIL`: the destination email address
+- `NOTIFY_FROM_EMAIL` *(optional)*: sender address (defaults to `SMTP_USERNAME`)
+
+### Troubleshooting SMTP errors
+- **`SMTPAuthenticationError` (535 / Username and Password not accepted):** Confirm `SMTP_USERNAME` is your full Gmail address, `SMTP_APP_PASSWORD` is a Google App Password (not your account password), and 2-Step Verification is enabled on the account.
+- **Connection timeout or refused:** Verify `SMTP_HOST` is `smtp.gmail.com` and `SMTP_PORT` is `587` (STARTTLS) or `465` (SSL).
+- **Email not received:** Check the workflow run logs in GitHub Actions (**Actions** tab) for `Notification marker tag` or `Failed to send notification email` messages, and check your Spam folder. If the tag `email-notification-sent=true` is not yet on the OCI instance, the next 5-minute run will retry automatically.
 
 ## Configuration summary
 

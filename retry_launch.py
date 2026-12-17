@@ -12,10 +12,13 @@ from __future__ import annotations
 
 import argparse
 import os
+import smtplib
+import ssl
 import sys
 import time
 import uuid
 from datetime import datetime, timezone
+from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +30,9 @@ MAX_OCPUS = 2.0  # This tenancy's known A1 quota.
 MAX_MEMORY_GB = 12.0  # This tenancy's known A1 quota.
 MAX_BOOT_VOLUME_GB = 200  # Conservative hard ceiling; default is 50 GB.
 MAX_BACKOFF_SECONDS = 900  # Cap exponential backoff for HTTP 429 rate limits.
+EMAIL_NOTIFIED_TAG_KEY = "email-notification-sent"
+OCI_COMPUTE_CONSOLE_URL = "https://cloud.oracle.com/compute/instances"
+EMAIL_SUBJECT = "Oracle Cloud VM Successfully Provisioned \u2013 Mumbai"
 
 
 def load_dotenv(path: Path) -> None:
@@ -155,6 +161,161 @@ def get_public_ip(compute: Any, network: Any, tenancy_id: str, instance_id: str)
         if vnic.public_ip:
             return vnic.public_ip
     return None
+
+
+def _clean_env_secret(name: str) -> str:
+    value = os.getenv(name, "").strip()
+    if not value or "YOUR_" in value or "REPLACE_WITH" in value or "<" in value:
+        return ""
+    return value
+
+
+def get_smtp_settings() -> dict[str, Any] | None:
+    """Read SMTP notification settings from environment variables; return None if unconfigured."""
+    username = _clean_env_secret("SMTP_USERNAME")
+    password = _clean_env_secret("SMTP_APP_PASSWORD")
+    to_email = _clean_env_secret("NOTIFY_TO_EMAIL")
+    if not username or not password or not to_email:
+        return None
+
+    host = os.getenv("SMTP_HOST", "smtp.gmail.com").strip() or "smtp.gmail.com"
+    raw_port = os.getenv("SMTP_PORT", "587").strip() or "587"
+    port = int(raw_port)
+    if port <= 0 or port > 65535:
+        raise ValueError(f"SMTP_PORT must be between 1 and 65535 (got {port}).")
+
+    from_email = _clean_env_secret("NOTIFY_FROM_EMAIL") or username
+    return {
+        "host": host,
+        "port": port,
+        "username": username,
+        "password": password,
+        "to_email": to_email,
+        "from_email": from_email,
+    }
+
+
+def is_notification_sent(instance: Any) -> bool:
+    """Return True if the OCI freeform tag indicates an email was already sent."""
+    tags = getattr(instance, "freeform_tags", None) or {}
+    return str(tags.get(EMAIL_NOTIFIED_TAG_KEY, "")).strip().lower() == "true"
+
+
+def mark_notification_sent(compute: Any, instance: Any) -> None:
+    """Persist the notification tag on the OCI instance while preserving existing freeform tags."""
+    existing_tags = dict(getattr(instance, "freeform_tags", None) or {})
+    existing_tags[EMAIL_NOTIFIED_TAG_KEY] = "true"
+    details = oci.core.models.UpdateInstanceDetails(freeform_tags=existing_tags)
+    compute.update_instance(instance.id, details)
+    # Keep the in-memory object aligned in case the caller inspects it afterwards.
+    try:
+        instance.freeform_tags = existing_tags
+    except Exception:
+        pass
+
+
+def build_notification_email(ctx: dict[str, Any], instance: Any, public_ip: str) -> EmailMessage:
+    """Build the provisioning confirmation email with connection details."""
+    shape_config = getattr(instance, "shape_config", None)
+    ocpus = float(getattr(shape_config, "ocpus", None) or ctx["ocpus"])
+    memory_gb = float(getattr(shape_config, "memory_in_gbs", None) or ctx["memory_gb"])
+    region = getattr(instance, "region", None) or EXPECTED_REGION
+    availability_domain = getattr(instance, "availability_domain", None) or "unknown"
+    shape = getattr(instance, "shape", None) or SHAPE
+    display_name = getattr(instance, "display_name", None) or ctx["display_name"]
+    lifecycle_state = getattr(instance, "lifecycle_state", None) or "RUNNING"
+    boot_gb = ctx["boot_gb"]
+    detected_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    body = (
+        f"Your Oracle Cloud Always Free VM is provisioned and currently {lifecycle_state}.\n\n"
+        "Instance Details\n"
+        "----------------\n"
+        f"Instance Name:       {display_name}\n"
+        f"Instance OCID:       {instance.id}\n"
+        f"Region:              {region}\n"
+        f"Availability Domain: {availability_domain}\n"
+        f"Shape:               {shape} ({ocpus:g} OCPU, {memory_gb:g} GB RAM)\n"
+        "Operating System:    Ubuntu 24.04 ARM\n"
+        f"Boot Volume Size:    {boot_gb} GB\n"
+        f"Public IPv4 Address: {public_ip}\n"
+        f"Lifecycle State:     {lifecycle_state}\n"
+        f"Detected At:         {detected_utc}\n\n"
+        "SSH Connection Commands\n"
+        "-----------------------\n"
+        "Windows PowerShell:\n"
+        f'ssh -i "$HOME\\.ssh\\oracle-immich" ubuntu@{public_ip}\n\n'
+        "Linux/macOS:\n"
+        f"ssh -i ~/.ssh/oracle-immich ubuntu@{public_ip}\n\n"
+        "Oracle Cloud Console\n"
+        "--------------------\n"
+        f"{OCI_COMPUTE_CONSOLE_URL}\n\n"
+        "Security Reminder\n"
+        "-----------------\n"
+        "Your SSH private key (oracle-immich) remains on your local computer and must never be uploaded or emailed.\n"
+    )
+    message = EmailMessage()
+    message["Subject"] = EMAIL_SUBJECT
+    message.set_content(body)
+    return message
+
+
+def send_smtp_email(smtp_cfg: dict[str, Any], message: EmailMessage) -> None:
+    """Send an email over TLS/STARTTLS using Python's standard library."""
+    message["From"] = smtp_cfg["from_email"]
+    message["To"] = smtp_cfg["to_email"]
+    recipients = [addr.strip() for addr in smtp_cfg["to_email"].split(",") if addr.strip()]
+    tls_context = ssl.create_default_context()
+
+    if smtp_cfg["port"] == 465:
+        with smtplib.SMTP_SSL(smtp_cfg["host"], smtp_cfg["port"], context=tls_context, timeout=30) as server:
+            server.login(smtp_cfg["username"], smtp_cfg["password"])
+            server.send_message(message, from_addr=smtp_cfg["from_email"], to_addrs=recipients)
+    else:
+        with smtplib.SMTP(smtp_cfg["host"], smtp_cfg["port"], timeout=30) as server:
+            server.ehlo()
+            server.starttls(context=tls_context)
+            server.ehlo()
+            server.login(smtp_cfg["username"], smtp_cfg["password"])
+            server.send_message(message, from_addr=smtp_cfg["from_email"], to_addrs=recipients)
+
+
+def maybe_notify_running_instance(ctx: dict[str, Any], instance: Any, public_ip: str | None) -> bool:
+    """Send a one-time email when the instance is RUNNING with a public IP and not yet marked."""
+    if getattr(instance, "lifecycle_state", None) != "RUNNING":
+        return False
+    if not public_ip:
+        log("Instance is RUNNING but no public IP is assigned yet; skipping email notification.")
+        return False
+    if is_notification_sent(instance):
+        log("Notification marker tag is already present; skipping duplicate email.")
+        return False
+
+    try:
+        smtp_cfg = get_smtp_settings()
+    except ValueError as exc:
+        log(f"Invalid SMTP notification configuration ({exc}); skipping email notification.")
+        return False
+
+    if not smtp_cfg:
+        log("SMTP notification environment variables are not configured; skipping email notification.")
+        return False
+
+    email_msg = build_notification_email(ctx, instance, public_ip)
+    try:
+        log(f"Sending provisioning notification email via {smtp_cfg['host']}:{smtp_cfg['port']}...")
+        send_smtp_email(smtp_cfg, email_msg)
+    except Exception as exc:
+        log(f"Failed to send notification email ({type(exc).__name__}: {exc}); instance remains eligible for retry.")
+        return False
+
+    log("Provisioning notification email sent successfully.")
+    try:
+        mark_notification_sent(ctx["compute"], instance)
+        log(f"Marked instance with freeform tag {EMAIL_NOTIFIED_TAG_KEY}=true.")
+    except Exception as exc:
+        log(f"Warning: email was sent, but updating OCI freeform tag failed ({type(exc).__name__}: {exc}).")
+    return True
 
 
 def make_launch_details(
@@ -303,6 +464,7 @@ def one_round(ctx: dict[str, Any]) -> str:
             if ip:
                 log(f"Public IP: {ip}")
                 log(f"SSH: ssh -i <your-private-ssh-key> ubuntu@{ip}")
+            maybe_notify_running_instance(ctx, existing, ip)
         log("No new instance will be created; duplicate prevention is active.")
         return "EXISTS"
 

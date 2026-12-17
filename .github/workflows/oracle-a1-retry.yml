@@ -69,4 +69,10 @@ jobs:
           RETRY_MEMORY_GB: '12'
           RETRY_BOOT_VOLUME_GB: '50'
           RETRY_INTERVAL_SECONDS: '60'
+          SMTP_HOST: 'smtp.gmail.com'
+          SMTP_PORT: '587'
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_APP_PASSWORD: ${{ secrets.SMTP_APP_PASSWORD }}
+          NOTIFY_TO_EMAIL: ${{ secrets.NOTIFY_TO_EMAIL }}
+          NOTIFY_FROM_EMAIL: ${{ secrets.NOTIFY_FROM_EMAIL }}
         run: python retry_launch.py --loop --max-runtime-seconds 180
