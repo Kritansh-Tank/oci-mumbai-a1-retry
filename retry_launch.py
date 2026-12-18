@@ -11,14 +11,20 @@ uses the original repository's paid oversize-then-resize strategy.
 from __future__ import annotations
 
 import argparse
+import ipaddress
+import logging
+import logging.handlers
+import math
 import os
+import random
 import smtplib
 import ssl
 import sys
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
@@ -29,10 +35,18 @@ SHAPE = "VM.Standard.A1.Flex"
 MAX_OCPUS = 2.0  # This tenancy's known A1 quota.
 MAX_MEMORY_GB = 12.0  # This tenancy's known A1 quota.
 MAX_BOOT_VOLUME_GB = 200  # Conservative hard ceiling; default is 50 GB.
+MIN_RETRY_INTERVAL_SECONDS = 60  # Hard floor to avoid excessive OCI API calls.
+DEFAULT_JITTER_SECONDS = 10  # Conservative positive jitter for 60-70s delays.
 MAX_BACKOFF_SECONDS = 900  # Cap exponential backoff for HTTP 429 rate limits.
+DEFAULT_LOG_FILE = "oci_capacity_retry.log"
+LOG_MAX_BYTES = 1_048_576  # 1 MiB per local log file.
+LOG_BACKUP_COUNT = 3
+DEFAULT_IP_POLL_ATTEMPTS = 3
+DEFAULT_IP_POLL_DELAY_SECONDS = 5.0
 EMAIL_NOTIFIED_TAG_KEY = "email-notification-sent"
 OCI_COMPUTE_CONSOLE_URL = "https://cloud.oracle.com/compute/instances"
 EMAIL_SUBJECT = "Oracle Cloud VM Successfully Provisioned \u2013 Mumbai"
+_FILE_LOGGER: logging.Logger | None = None
 
 
 def load_dotenv(path: Path) -> None:
@@ -57,9 +71,48 @@ def env_required(name: str) -> str:
     return value
 
 
+def configure_file_logger(log_path_str: str | None = None) -> None:
+    """Configure bounded rotating file logging without duplicating console output."""
+    global _FILE_LOGGER
+    logger = logging.getLogger("oci_mumbai_a1_retry.file")
+    for existing in list(logger.handlers):
+        logger.removeHandler(existing)
+        try:
+            existing.close()
+        except Exception:
+            pass
+
+    if log_path_str is None:
+        log_path_str = os.getenv("RETRY_LOG_FILE", DEFAULT_LOG_FILE).strip()
+    if not log_path_str or log_path_str.lower() in ("none", "off", "false"):
+        _FILE_LOGGER = None
+        return
+
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    try:
+        handler = logging.handlers.RotatingFileHandler(
+            Path(log_path_str),
+            maxBytes=LOG_MAX_BYTES,
+            backupCount=LOG_BACKUP_COUNT,
+            encoding="utf-8",
+        )
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        logger.addHandler(handler)
+        _FILE_LOGGER = logger
+    except Exception:
+        _FILE_LOGGER = None
+
+
 def log(message: str) -> None:
     stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
-    print(f"[{stamp}] {message}", flush=True)
+    formatted = f"[{stamp}] {message}"
+    print(formatted, flush=True)
+    if _FILE_LOGGER is not None:
+        try:
+            _FILE_LOGGER.info(formatted)
+        except Exception:
+            pass
 
 
 def get_ssh_public_key() -> str:
@@ -152,14 +205,58 @@ def existing_named_instance(compute: Any, tenancy_id: str, display_name: str) ->
     return None
 
 
-def get_public_ip(compute: Any, network: Any, tenancy_id: str, instance_id: str) -> str | None:
-    attachments = oci.pagination.list_call_get_all_results(
-        compute.list_vnic_attachments, tenancy_id, instance_id=instance_id
-    ).data
-    for attachment in attachments:
-        vnic = network.get_vnic(attachment.vnic_id).data
-        if vnic.public_ip:
-            return vnic.public_ip
+def _is_valid_ipv4(value: Any) -> bool:
+    if not value:
+        return False
+    try:
+        ipaddress.IPv4Address(str(value).strip())
+        return True
+    except ValueError:
+        return False
+
+
+def get_public_ip(
+    compute: Any,
+    network: Any,
+    tenancy_id: str,
+    instance_id: str,
+    *,
+    max_attempts: int = 1,
+    delay_seconds: float = 0.0,
+    deadline_monotonic: float | None = None,
+) -> str | None:
+    """Retrieve a verified public IPv4 address for an instance with bounded polling."""
+    attempts = max(1, int(max_attempts))
+    delay = max(0.0, float(delay_seconds))
+
+    for attempt in range(1, attempts + 1):
+        attachments = oci.pagination.list_call_get_all_results(
+            compute.list_vnic_attachments, tenancy_id, instance_id=instance_id
+        ).data
+        for attachment in attachments:
+            if getattr(attachment, "lifecycle_state", None) in ("DETACHING", "DETACHED"):
+                continue
+            try:
+                vnic = network.get_vnic(attachment.vnic_id).data
+            except oci.exceptions.ServiceError:
+                continue
+            candidate = getattr(vnic, "public_ip", None)
+            if _is_valid_ipv4(candidate):
+                return str(candidate).strip()
+
+        if attempt >= attempts or delay <= 0:
+            break
+        if deadline_monotonic is not None:
+            remaining_budget = deadline_monotonic - time.monotonic()
+            if remaining_budget <= 1.0:
+                log("Runtime budget nearly exhausted; stopping public IP polling for this run.")
+                break
+            sleep_for = min(delay, max(0.0, remaining_budget - 1.0))
+        else:
+            sleep_for = delay
+        if sleep_for > 0:
+            log(f"Public IP not yet assigned (poll {attempt}/{attempts}); waiting {sleep_for:.1f}s...")
+            time.sleep(sleep_for)
     return None
 
 
@@ -282,23 +379,28 @@ def send_smtp_email(smtp_cfg: dict[str, Any], message: EmailMessage) -> None:
 
 def maybe_notify_running_instance(ctx: dict[str, Any], instance: Any, public_ip: str | None) -> bool:
     """Send a one-time email when the instance is RUNNING with a public IP and not yet marked."""
+    diagnostics = ctx.setdefault("diagnostics", {})
     if getattr(instance, "lifecycle_state", None) != "RUNNING":
         return False
     if not public_ip:
         log("Instance is RUNNING but no public IP is assigned yet; skipping email notification.")
+        diagnostics["notification_status"] = "Pending (waiting for public IP)"
         return False
     if is_notification_sent(instance):
         log("Notification marker tag is already present; skipping duplicate email.")
+        diagnostics["notification_status"] = "Already sent (deduplicated)"
         return False
 
     try:
         smtp_cfg = get_smtp_settings()
     except ValueError as exc:
         log(f"Invalid SMTP notification configuration ({exc}); skipping email notification.")
+        diagnostics["notification_status"] = "Skipped (invalid SMTP configuration)"
         return False
 
     if not smtp_cfg:
         log("SMTP notification environment variables are not configured; skipping email notification.")
+        diagnostics["notification_status"] = "Skipped (SMTP not configured)"
         return False
 
     email_msg = build_notification_email(ctx, instance, public_ip)
@@ -307,15 +409,143 @@ def maybe_notify_running_instance(ctx: dict[str, Any], instance: Any, public_ip:
         send_smtp_email(smtp_cfg, email_msg)
     except Exception as exc:
         log(f"Failed to send notification email ({type(exc).__name__}: {exc}); instance remains eligible for retry.")
+        diagnostics["notification_status"] = "Pending (SMTP failed; will retry)"
         return False
 
     log("Provisioning notification email sent successfully.")
+    diagnostics["notification_status"] = "Sent"
     try:
         mark_notification_sent(ctx["compute"], instance)
         log(f"Marked instance with freeform tag {EMAIL_NOTIFIED_TAG_KEY}=true.")
     except Exception as exc:
         log(f"Warning: email was sent, but updating OCI freeform tag failed ({type(exc).__name__}: {exc}).")
     return True
+
+
+def compute_jittered_interval(interval: int, jitter: int) -> float:
+    """Return a randomized delay >= MIN_RETRY_INTERVAL_SECONDS within [interval - jitter, interval + jitter]."""
+    safe_jitter = max(0, int(jitter))
+    min_delay = max(MIN_RETRY_INTERVAL_SECONDS, int(interval) - safe_jitter)
+    max_delay = max(min_delay, int(interval) + safe_jitter)
+    if max_delay == min_delay:
+        return float(min_delay)
+    return round(random.uniform(min_delay, max_delay), 2)
+
+
+def parse_retry_after_seconds(headers: Any) -> int | None:
+    """Parse an integer or HTTP-date Retry-After response header into positive seconds."""
+    if not headers or not hasattr(headers, "items"):
+        return None
+    raw_value: Any = None
+    for key, value in headers.items():
+        if str(key).lower() == "retry-after":
+            raw_value = value
+            break
+    if raw_value is None:
+        return None
+
+    text = str(raw_value).strip()
+    if not text:
+        return None
+    try:
+        seconds = math.ceil(float(text))
+        return seconds if seconds > 0 else None
+    except ValueError:
+        pass
+    try:
+        retry_dt = parsedate_to_datetime(text)
+        if retry_dt.tzinfo is None:
+            retry_dt = retry_dt.replace(tzinfo=timezone.utc)
+        delta = (retry_dt - datetime.now(timezone.utc)).total_seconds()
+        seconds = math.ceil(delta)
+        return seconds if seconds > 0 else None
+    except Exception:
+        return None
+
+
+def validate_subnet(network: Any, subnet_id: str) -> Any:
+    """Verify subnet availability, public-IP policy, route table availability, and IGW route."""
+    subnet = network.get_subnet(subnet_id).data
+    if subnet.lifecycle_state != "AVAILABLE":
+        raise ValueError(f"Subnet {subnet.display_name} is {subnet.lifecycle_state}, not AVAILABLE.")
+    if getattr(subnet, "prohibit_public_ip_on_vnic", False):
+        raise ValueError(
+            f"Subnet {subnet.display_name} prohibits public IPv4 assignment "
+            "(prohibit_public_ip_on_vnic=True). Configure a Mumbai public subnet."
+        )
+    log(f"Subnet OK: {subnet.display_name} [{subnet.id}] / {subnet.cidr_block} (public IP allowed)")
+
+    route_table_id = getattr(subnet, "route_table_id", None)
+    if not route_table_id:
+        raise ValueError(
+            f"Subnet {subnet.display_name} has no route_table_id; cannot verify Internet Gateway routing."
+        )
+    try:
+        route_table = network.get_route_table(route_table_id).data
+    except oci.exceptions.ServiceError as exc:
+        code = str(exc.code or "")
+        if exc.status in (401, 403) or "notauthorized" in code.lower():
+            log(
+                f"WARNING: Route table validation skipped due to OCI API permission error "
+                f"[{exc.status} / {code}]: {exc.message}. Internet Gateway route is unverified."
+            )
+        else:
+            log(
+                f"WARNING: Could not verify subnet route table [{exc.status} / {code}]: "
+                f"{exc.message}. Internet Gateway route is unverified."
+            )
+        return subnet
+
+    rt_state = getattr(route_table, "lifecycle_state", "AVAILABLE")
+    if rt_state != "AVAILABLE":
+        raise ValueError(f"Subnet route table {route_table_id} is {rt_state}, not AVAILABLE.")
+    rules = getattr(route_table, "route_rules", None) or []
+    has_igw_route = any(
+        (getattr(rule, "network_entity_id", "") or "").startswith("ocid1.internetgateway")
+        and (getattr(rule, "destination", None) or getattr(rule, "cidr_block", None)) == "0.0.0.0/0"
+        for rule in rules
+    )
+    if not has_igw_route:
+        raise ValueError(
+            f"Subnet {subnet.display_name} route table {route_table_id} has no 0.0.0.0/0 route to an Internet Gateway."
+        )
+    log("Subnet route table OK: 0.0.0.0/0 -> Internet Gateway.")
+    return subnet
+
+
+def next_cron_run_utc(now_utc: datetime | None = None) -> str:
+    """Return the next UTC timestamp matching workflow schedule '2/5 * * * *'."""
+    now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    candidate = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    while (candidate.minute - 2) % 5 != 0:
+        candidate += timedelta(minutes=1)
+    return candidate.strftime("%Y-%m-%d %H:%M UTC (cron: 2/5 * * * *)")
+
+
+def write_github_step_summary(summary: dict[str, Any]) -> None:
+    """Write a concise, secret-free Markdown step summary when running inside GitHub Actions."""
+    summary_path = os.getenv("GITHUB_STEP_SUMMARY", "").strip()
+    if not summary_path:
+        return
+    lines = [
+        "### OCI Mumbai A1.Flex Provisioning Summary",
+        "",
+        "| Field | Value |",
+        "|---|---|",
+        f"| Region / Instance | `{EXPECTED_REGION}` / `{summary.get('display_name', 'oci-a1-free-server')}` |",
+        f"| Outcome | `{summary.get('outcome', 'UNKNOWN')}` |",
+        f"| Capacity Available | {summary.get('capacity_available', 'Unknown')} |",
+        f"| Latest Lifecycle State | `{summary.get('lifecycle_state', 'None')}` |",
+        f"| Retry Attempts | {summary.get('attempts', 0)} |",
+        f"| Next Scheduled Workflow Retry | {summary.get('next_scheduled_retry', next_cron_run_utc())} |",
+        f"| Notification Status | {summary.get('notification_status', 'Pending')} |",
+        "",
+    ]
+    try:
+        with open(summary_path, "a", encoding="utf-8") as handle:
+            handle.write("\n".join(lines))
+    except Exception:
+        pass
 
 
 def make_launch_details(
@@ -360,6 +590,9 @@ def validate_and_prepare() -> dict[str, Any]:
     memory_gb = float(os.getenv("RETRY_MEMORY_GB", str(MAX_MEMORY_GB)))
     boot_gb = int(os.getenv("RETRY_BOOT_VOLUME_GB", "50"))
     interval = int(os.getenv("RETRY_INTERVAL_SECONDS", "180"))
+    jitter = int(os.getenv("RETRY_JITTER_SECONDS", str(DEFAULT_JITTER_SECONDS)))
+    ip_poll_attempts = int(os.getenv("RETRY_IP_POLL_ATTEMPTS", str(DEFAULT_IP_POLL_ATTEMPTS)))
+    ip_poll_delay_seconds = float(os.getenv("RETRY_IP_POLL_DELAY_SECONDS", str(DEFAULT_IP_POLL_DELAY_SECONDS)))
 
     # Hard guardrails: this tool must never request resources above this tenancy's known free quota.
     if ocpus <= 0 or ocpus > MAX_OCPUS:
@@ -368,8 +601,14 @@ def validate_and_prepare() -> dict[str, Any]:
         raise ValueError(f"RETRY_MEMORY_GB must be >0 and <= {MAX_MEMORY_GB}; refusing any larger request.")
     if boot_gb <= 0 or boot_gb > MAX_BOOT_VOLUME_GB:
         raise ValueError(f"RETRY_BOOT_VOLUME_GB must be >0 and <= {MAX_BOOT_VOLUME_GB}.")
-    if interval < 60:
-        raise ValueError("RETRY_INTERVAL_SECONDS must be at least 60 seconds to avoid excessive API calls.")
+    if interval < MIN_RETRY_INTERVAL_SECONDS:
+        raise ValueError(f"RETRY_INTERVAL_SECONDS must be at least {MIN_RETRY_INTERVAL_SECONDS} seconds to avoid excessive API calls.")
+    if jitter < 0:
+        raise ValueError("RETRY_JITTER_SECONDS cannot be negative.")
+    if ip_poll_attempts < 1 or ip_poll_attempts > 10:
+        raise ValueError("RETRY_IP_POLL_ATTEMPTS must be between 1 and 10.")
+    if ip_poll_delay_seconds < 0 or ip_poll_delay_seconds > 30:
+        raise ValueError("RETRY_IP_POLL_DELAY_SECONDS must be between 0 and 30.")
 
     identity = oci.identity.IdentityClient(config)
     compute = oci.core.ComputeClient(config)
@@ -388,10 +627,7 @@ def validate_and_prepare() -> dict[str, Any]:
             "Always Free compute is tied to the home region; refusing to launch elsewhere."
         )
 
-    subnet = network.get_subnet(subnet_id).data
-    if subnet.lifecycle_state != "AVAILABLE":
-        raise ValueError(f"Subnet {subnet.display_name} is {subnet.lifecycle_state}, not AVAILABLE.")
-    log(f"Subnet OK: {subnet.display_name} [{subnet.id}] / {subnet.cidr_block}")
+    validate_subnet(network, subnet_id)
 
     image = discover_image(compute, tenancy_id)
     image_compat = oci.pagination.list_call_get_all_results(
@@ -433,7 +669,7 @@ def validate_and_prepare() -> dict[str, Any]:
 
     log(f"Discovered {len(availability_domains)} availability domain(s). Fault domain will be selected automatically by OCI.")
     log(f"Requested size: {ocpus:g} OCPU / {memory_gb:g} GB RAM / {boot_gb} GB boot volume.")
-    log(f"Display name: {display_name}")
+    log(f"Region: {EXPECTED_REGION} | Display name: {display_name}")
     return {
         "config": config,
         "tenancy_id": tenancy_id,
@@ -446,31 +682,90 @@ def validate_and_prepare() -> dict[str, Any]:
         "memory_gb": memory_gb,
         "boot_gb": boot_gb,
         "interval": interval,
+        "jitter": jitter,
+        "ip_poll_attempts": ip_poll_attempts,
+        "ip_poll_delay_seconds": ip_poll_delay_seconds,
         "image": image,
         "placements": placements,
+        "diagnostics": {},
     }
+
+
+def _handle_running_instance(ctx: dict[str, Any], instance: Any) -> None:
+    ip = get_public_ip(
+        ctx["compute"],
+        ctx["network"],
+        ctx["tenancy_id"],
+        instance.id,
+        max_attempts=ctx.get("ip_poll_attempts", 1),
+        delay_seconds=ctx.get("ip_poll_delay_seconds", 0.0),
+        deadline_monotonic=ctx.get("deadline_monotonic"),
+    )
+    if ip:
+        log(f"Public IP: {ip}")
+        log(f"SSH: ssh -i <your-private-ssh-key> ubuntu@{ip}")
+    maybe_notify_running_instance(ctx, instance, ip)
+
+
+def reconcile_ambiguous_launch(ctx: dict[str, Any], exc: BaseException, ad: str) -> str:
+    """Reconcile OCI state after an ambiguous network/timeout error during launch_instance."""
+    diagnostics = ctx.setdefault("diagnostics", {})
+    log(f"Ambiguous network/timeout error during launch in {ad} ({type(exc).__name__}: {exc}).")
+    log("Launch outcome is uncertain; reconciling instance state with Oracle Cloud before taking further action...")
+    try:
+        reconciled = existing_named_instance(ctx["compute"], ctx["tenancy_id"], ctx["display_name"])
+    except Exception as reconcile_exc:
+        log(f"Reconciliation check failed ({type(reconcile_exc).__name__}: {reconcile_exc}); will retry safely after wait.")
+        return "RETRY_LATER"
+
+    if not reconciled:
+        log(
+            f"Reconciliation confirmed no existing instance named {ctx['display_name']!r}; "
+            "permitting controlled retry after delay."
+        )
+        diagnostics["lifecycle_state"] = "None"
+        return "RETRY_LATER"
+
+    state = getattr(reconciled, "lifecycle_state", "UNKNOWN")
+    diagnostics["lifecycle_state"] = state
+    diagnostics["capacity_available"] = "Yes"
+    log(
+        f"Reconciliation found existing instance {reconciled.id} in state {state}; "
+        "will not issue another launch request."
+    )
+    if state in ("PROVISIONING", "STARTING"):
+        log("Treating existing instance as an accepted launch; subsequent runs will monitor it.")
+        diagnostics["notification_status"] = "Pending (instance provisioning)"
+        return "EXISTS"
+    if state == "RUNNING":
+        _handle_running_instance(ctx, reconciled)
+        return "EXISTS"
+    return "EXISTS"
 
 
 def one_round(ctx: dict[str, Any]) -> str:
     compute = ctx["compute"]
     tenancy_id = ctx["tenancy_id"]
     display_name = ctx["display_name"]
+    diagnostics = ctx.setdefault("diagnostics", {})
+    diagnostics.pop("last_retry_after", None)
 
     existing = existing_named_instance(compute, tenancy_id, display_name)
     if existing:
-        log(f"An instance named {display_name!r} already exists: {existing.id} ({existing.lifecycle_state}).")
-        if existing.lifecycle_state == "RUNNING":
-            ip = get_public_ip(compute, ctx["network"], tenancy_id, existing.id)
-            if ip:
-                log(f"Public IP: {ip}")
-                log(f"SSH: ssh -i <your-private-ssh-key> ubuntu@{ip}")
-            maybe_notify_running_instance(ctx, existing, ip)
+        state = getattr(existing, "lifecycle_state", "UNKNOWN")
+        diagnostics["lifecycle_state"] = state
+        diagnostics["capacity_available"] = "N/A (instance already exists)"
+        log(f"An instance named {display_name!r} already exists: {existing.id} ({state}).")
+        if state == "RUNNING":
+            _handle_running_instance(ctx, existing)
+        else:
+            diagnostics["notification_status"] = f"Pending (instance state: {state})"
         log("No new instance will be created; duplicate prevention is active.")
         return "EXISTS"
 
     image = ctx["image"]
     for ad in ctx["placements"]:
-        log(f"Trying {SHAPE} in {ad} (fault domain: OCI automatic selection)...")
+        log(f"Trying {SHAPE} in {ad} (region: {EXPECTED_REGION}, fault domain: OCI automatic selection)...")
         details = make_launch_details(
             tenancy_id=tenancy_id,
             ad=ad,
@@ -491,11 +786,15 @@ def one_round(ctx: dict[str, Any]) -> str:
                 retry_strategy=oci.retry.NoneRetryStrategy(),
             )
             instance = response.data
+            state = getattr(instance, "lifecycle_state", "PROVISIONING")
+            diagnostics["lifecycle_state"] = state
+            diagnostics["capacity_available"] = "Yes"
+            diagnostics["notification_status"] = "Pending (instance provisioning)"
             log("SUCCESS: Oracle accepted the instance launch request.")
             log(f"Instance OCID: {instance.id}")
             log(f"Availability domain: {instance.availability_domain}")
             log("Fault domain: selected automatically by OCI")
-            log(f"Lifecycle state: {instance.lifecycle_state}")
+            log(f"Lifecycle state: {state}")
             log("The instance may take a few minutes to reach RUNNING. Later scheduled runs will detect it and will not create duplicates.")
             return "CREATED"
         except oci.exceptions.ServiceError as exc:
@@ -505,16 +804,22 @@ def one_round(ctx: dict[str, Any]) -> str:
                 log(f"No host capacity in availability domain {ad} with automatic fault-domain selection.")
                 continue
             if exc.status == 429 or "TooManyRequests" in code:
-                log(f"OCI rate limit reached (429): {message}")
+                retry_after = parse_retry_after_seconds(getattr(exc, "headers", None))
+                diagnostics["last_retry_after"] = retry_after
+                if retry_after:
+                    log(f"OCI rate limit reached (429, Retry-After={retry_after}s): {message}")
+                else:
+                    log(f"OCI rate limit reached (429): {message}")
                 return "RATE_LIMITED"
             log(f"Non-capacity OCI error [{exc.status} / {code}]: {message}")
+            diagnostics["capacity_available"] = "Unknown (OCI error)"
             return "ERROR"
-        except (oci.exceptions.ConnectTimeout, oci.exceptions.RequestException) as exc:
-            log(f"Network/timeout error during launch: {exc}")
-            log("The request outcome may be ambiguous. Stopping now; the next run checks for the named instance before creating another.")
-            return "RETRY_LATER"
+        except (oci.exceptions.ConnectTimeout, oci.exceptions.RequestException, TimeoutError, ConnectionError) as exc:
+            return reconcile_ambiguous_launch(ctx, exc, ad)
 
     log("No capacity found in any eligible availability domain during this round.")
+    diagnostics["capacity_available"] = "No"
+    diagnostics["lifecycle_state"] = "None"
     return "NO_CAPACITY"
 
 
@@ -537,69 +842,125 @@ def main() -> int:
         parser.error("--max-runtime-seconds requires --loop")
 
     load_dotenv(Path(__file__).resolve().with_name(".env"))
+    configure_file_logger()
+    summary: dict[str, Any] = {
+        "display_name": os.getenv("RETRY_DISPLAY_NAME", "oci-a1-free-server").strip() or "oci-a1-free-server",
+        "outcome": "UNKNOWN",
+        "capacity_available": "Unknown",
+        "lifecycle_state": "None",
+        "attempts": 0,
+        "next_scheduled_retry": next_cron_run_utc(),
+        "notification_status": "Pending",
+    }
+
     try:
         ctx = validate_and_prepare()
     except ValueError as exc:
         log(f"CONFIGURATION ERROR: {exc}")
+        summary["outcome"] = "CONFIGURATION_ERROR"
+        write_github_step_summary(summary)
         return 2
     except oci.exceptions.ServiceError as exc:
         log(f"OCI PRE-FLIGHT ERROR [{exc.status} / {exc.code}]: {exc.message}")
+        summary["outcome"] = "PRE_FLIGHT_ERROR"
+        write_github_step_summary(summary)
         return 2
     except Exception as exc:
         log(f"PRE-FLIGHT ERROR: {type(exc).__name__}: {exc}")
+        summary["outcome"] = "PRE_FLIGHT_ERROR"
+        write_github_step_summary(summary)
         return 2
 
+    summary["display_name"] = ctx["display_name"]
     if args.check:
         log("Pre-flight checks passed. No instance was launched (--check).")
+        summary["outcome"] = "CHECK_PASSED"
+        summary["capacity_available"] = "N/A (--check)"
+        write_github_step_summary(summary)
         return 0
 
     loop_started = time.monotonic()
+    deadline_monotonic = (
+        loop_started + args.max_runtime_seconds if args.max_runtime_seconds else None
+    )
+    ctx["deadline_monotonic"] = deadline_monotonic
     rate_limit_streak = 0
+    attempt = 0
+
+    def _finalize(exit_code: int, outcome: str) -> int:
+        diag = ctx.get("diagnostics", {})
+        summary["outcome"] = outcome
+        summary["attempts"] = attempt
+        summary["capacity_available"] = diag.get("capacity_available", summary["capacity_available"])
+        summary["lifecycle_state"] = diag.get("lifecycle_state", summary["lifecycle_state"])
+        summary["notification_status"] = diag.get("notification_status", summary["notification_status"])
+        if outcome == "EXISTS" and summary["lifecycle_state"] == "RUNNING":
+            summary["next_scheduled_retry"] = "Not needed (instance RUNNING)"
+        write_github_step_summary(summary)
+        return exit_code
+
     while True:
+        attempt += 1
+        log(f"[Attempt #{attempt}] Region={EXPECTED_REGION} | Instance={ctx['display_name']}")
         result = one_round(ctx)
+        log(f"[Attempt #{attempt}] Round outcome: {result}")
         if result in ("CREATED", "EXISTS"):
-            return 0
+            return _finalize(0, result)
         if result == "ERROR":
-            return 1
+            return _finalize(1, result)
         if not args.loop:
             if result == "RATE_LIMITED":
                 log("Stopping this run; try again on the next scheduled run or after the configured wait.")
             # Capacity exhaustion and transient rate limiting are expected; the next scheduled run retries.
-            return 0
+            return _finalize(0, result)
+
         if result == "RATE_LIMITED":
             rate_limit_streak += 1
-            base_sleep = min(
+            exp_backoff = min(
                 MAX_BACKOFF_SECONDS,
                 ctx["interval"] * (2 ** rate_limit_streak),
             )
+            retry_after = ctx.get("diagnostics", {}).get("last_retry_after")
+            base_sleep: float = float(max(exp_backoff, retry_after)) if retry_after else float(exp_backoff)
         else:
             rate_limit_streak = 0
-            base_sleep = ctx["interval"]
-        if args.max_runtime_seconds:
-            remaining = args.max_runtime_seconds - (
-                time.monotonic() - loop_started
-            )
+            base_sleep = compute_jittered_interval(ctx["interval"], ctx.get("jitter", DEFAULT_JITTER_SECONDS))
+
+        if deadline_monotonic is not None:
+            remaining = deadline_monotonic - time.monotonic()
             if remaining <= 0:
                 log("Retry window elapsed. Stopping this run.")
-                return 0
-            sleep_seconds = min(base_sleep, max(1, int(remaining)))
+                return _finalize(0, result)
+            if result == "RATE_LIMITED" and base_sleep > remaining:
+                log(
+                    f"Required rate-limit backoff ({base_sleep:.1f}s) exceeds remaining retry window "
+                    f"({remaining:.1f}s). Stopping this run without retrying early."
+                )
+                return _finalize(0, result)
+            sleep_seconds = min(base_sleep, remaining)
         else:
             sleep_seconds = base_sleep
+
+        next_attempt_at = datetime.now().astimezone() + timedelta(seconds=sleep_seconds)
+        next_stamp = next_attempt_at.strftime("%Y-%m-%d %H:%M:%S %Z")
         if result == "RATE_LIMITED":
-            log(f"Rate-limit exponential backoff (attempt {rate_limit_streak}): waiting {sleep_seconds} seconds before another attempt...")
+            log(
+                f"Rate-limit backoff (attempt {rate_limit_streak}): waiting {sleep_seconds:.1f} seconds "
+                f"before another attempt (next attempt ~{next_stamp})..."
+            )
         else:
-            log(f"Waiting {sleep_seconds} seconds before another attempt...")
+            log(
+                f"Waiting {sleep_seconds:.1f} seconds before another attempt "
+                f"(next attempt ~{next_stamp})..."
+            )
         try:
             time.sleep(sleep_seconds)
         except KeyboardInterrupt:
             log("Stopped by user.")
-            return 130
-        if (
-            args.max_runtime_seconds
-            and time.monotonic() - loop_started >= args.max_runtime_seconds
-        ):
+            return _finalize(130, "INTERRUPTED")
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
             log("Retry window elapsed. Stopping this run.")
-            return 0
+            return _finalize(0, result)
 
 
 if __name__ == "__main__":

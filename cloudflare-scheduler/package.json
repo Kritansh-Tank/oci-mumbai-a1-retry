@@ -1,0 +1,15 @@
+{
+  "name": "oci-a1-github-dispatcher",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Cloudflare Workers Cron scheduler that safely dispatches the OCI Mumbai A1.Flex GitHub Actions provisioner.",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/worker.test.js",
+    "dev": "wrangler dev --test-scheduled",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

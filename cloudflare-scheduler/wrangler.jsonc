@@ -1,0 +1,34 @@
+{
+  "name": "oci-a1-github-dispatcher",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "triggers": {
+    "crons": [
+      "*/5 * * * *"
+    ]
+  },
+  // Create the KV namespace first with:
+  //   npx wrangler kv namespace create OCI_SCHEDULER_STATE
+  // Then replace the placeholder ID below with the actual ID returned by Wrangler.
+  "kv_namespaces": [
+    {
+      "binding": "SCHEDULER_STATE",
+      "id": "e7e154110c9742f6b91a4cb02a5656ee"
+    }
+  ],
+  "vars": {
+    "GITHUB_OWNER": "Kritansh-Tank",
+    "GITHUB_REPO": "oci-mumbai-a1-retry",
+    "GITHUB_WORKFLOW_FILE": "oracle-a1-retry.yml",
+    "GITHUB_REF": "main",
+    "DISPATCH_ENABLED": "false",
+    "STALE_RUN_THRESHOLD_MINUTES": "15",
+    "STALE_WARNING_INTERVAL_MINUTES": "30",
+    "UNCERTAIN_DISPATCH_COOLDOWN_MINUTES": "15",
+    "API_BACKOFF_BASE_MINUTES": "5",
+    "API_BACKOFF_MAX_MINUTES": "60",
+    "HEARTBEAT_GAP_THRESHOLD_MINUTES": "7",
+    "STATE_TTL_SECONDS": "2592000"
+  }
+}

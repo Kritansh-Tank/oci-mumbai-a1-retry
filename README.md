@@ -17,7 +17,7 @@ rotating through all availability-domain / fault-domain placements returned by O
   unless `OCI_IMAGE_ID` is explicitly supplied.
 - Checks for an existing instance with the configured display name and checks current A1 quota
   usage before launching; it will not intentionally create a duplicate.
-- Uses a 180-second retry interval in local loop mode (with exponential backoff on OCI HTTP 429 rate-limit responses). The GitHub Actions workflow retries every 60 seconds within a 180-second window on a 5-minute schedule, so your laptop does not need to stay on.
+- Uses a 180-second retry interval in local loop mode (with ±`RETRY_JITTER_SECONDS` random jitter and exponential backoff/`Retry-After` handling on OCI HTTP 429 responses). The GitHub Actions workflow retries every 60–70 seconds (60s base + 10s jitter) within a 180-second window on a `2/5 * * * *` schedule, so your laptop does not need to stay on.
 - Does not use the original paid oversize-then-resize workaround.
 
 **Important:** an automated retry does not create capacity. It only makes another legitimate
@@ -107,7 +107,18 @@ python retry_launch.py --loop
 Stop with `Ctrl+C`. The default loop interval is 180 seconds; the script refuses intervals
 below 60 seconds.
 
-## 5. Run from GitHub Actions (recommended if the laptop must stay off)
+## 5. Run from GitHub Actions & Cloudflare Workers Cron
+
+### Architecture overview
+Provisioning runs in GitHub Actions (`retry_launch.py`), while scheduling can be driven reliably every 5 minutes by the Cloudflare Worker in [cloudflare-scheduler/](cloudflare-scheduler/README.md):
+
+```text
+Cloudflare Cron (*/5 * * * * UTC) ─▶ Cloudflare Worker (KV state + GitHub API checks)
+  └─▶ GitHub workflow_dispatch (trigger_source=cloudflare-worker) ─▶ retry_launch.py ─▶ OCI ap-mumbai-1
+```
+
+- **Phase A (current default):** `DISPATCH_ENABLED="false"` in [wrangler.jsonc](cloudflare-scheduler/wrangler.jsonc) runs Cloudflare Cron heartbeats in dry-run mode while GitHub's native `2/5 * * * *` schedule remains active.
+- **Phase B (final cutover):** Only after dry-run verification, remove `schedule:` from [oracle-a1-retry.yml](.github/workflows/oracle-a1-retry.yml) and set `DISPATCH_ENABLED="true"` in Cloudflare. Full setup, KV creation, fine-grained PAT instructions, cutover, and rollback steps are in [cloudflare-scheduler/README.md](cloudflare-scheduler/README.md).
 
 Upload these project files to your GitHub repository (public or private). Under
 **Settings → Secrets and variables → Actions → New repository secret**, add:
@@ -130,10 +141,17 @@ Upload these project files to your GitHub repository (public or private). Under
 Do not put any API private key, SSH private key, or SMTP password in source files, commits, workflow YAML, or
 repository variables. GitHub Actions Secrets are used for credentials.
 
-The workflow runs every 5 minutes (retrying every 60 seconds for up to 180 seconds per run) and can also be started manually from
+The workflow runs every 5 minutes (`2/5 * * * *`, retrying every 60–70 seconds for up to 180 seconds per run) and can also be started manually from
 **Actions → Oracle A1 capacity retry (Mumbai) → Run workflow**. Scheduled workflows run from the
 repository's default branch and GitHub may delay scheduled jobs. If the repository is private,
 keep an eye on your GitHub Actions included-minute allowance.
+
+### Reliability features & diagnostics
+- **Randomised retry jitter (`RETRY_JITTER_SECONDS`):** In GitHub Actions, `RETRY_INTERVAL_SECONDS=60` with `RETRY_JITTER_SECONDS=10` produces random delays between 60 and 70 seconds (enforcing a strict 60-second floor). We use 60–70 seconds rather than a 15-minute wait because each scheduled workflow run executes inside a 180-second bounded window every 5 minutes. Jitter improves request distribution across runs and avoids synchronized bursts, **but it does not create Oracle host capacity**. HTTP 429 rate-limit backoff and server `Retry-After` headers are never reduced by jitter.
+- **Ambiguous network-error reconciliation:** If `launch_instance` fails with a timeout or transient network error (`ConnectTimeout`, `RequestException`, etc.), the script logs that the outcome is uncertain and immediately queries OCI for `oci-a1-free-server`. If the VM already exists (`PROVISIONING`, `STARTING`, or `RUNNING`), it stops without launching a duplicate (and triggers notification if `RUNNING` with a public IP). Only if OCI confirms no instance exists is a controlled retry allowed after the wait delay.
+- **Public IP polling & notification:** When `oci-a1-free-server` is `RUNNING`, `get_public_ip()` performs bounded polling (`RETRY_IP_POLL_ATTEMPTS=3`, `RETRY_IP_POLL_DELAY_SECONDS=5`, respecting any remaining `--max-runtime-seconds` budget) to retrieve a verified IPv4 address. If no public IP is ready yet, it skips the email and lets the next scheduled run re-check.
+- **Pre-flight subnet checks:** Pre-flight validates subnet `AVAILABLE` state, confirms `prohibit_public_ip_on_vnic` is false, checks route table `AVAILABLE` state, and fails pre-flight if the route table is confirmed to lack a `0.0.0.0/0` Internet Gateway route (logging an explicit unverified warning if route-table API read permissions are denied).
+- **Inspecting logs & GitHub Step Summaries:** Locally, logs are written both to stdout and a size-bounded rotating file (`oci_capacity_retry.log`, configurable via `RETRY_LOG_FILE`, 1 MiB × 3 backups) without secrets. In GitHub Actions, each run posts a concise Markdown summary to `$GITHUB_STEP_SUMMARY` on the run page showing outcome, capacity status, lifecycle state, retry count, next scheduled run, and email notification status—without uploading extra workflow artifacts.
 
 ## 6. What counts as success?
 
@@ -188,7 +206,7 @@ In your repository, open **Settings → Secrets and variables → Actions → Ne
 | OCPU | 2 | Maximum 2 for this tenancy's known quota |
 | RAM | 12 GB | Maximum 12 GB for this tenancy's known quota |
 | Boot volume | 50 GB | Script hard maximum 200 GB |
-| Retry interval | 180 seconds (60 seconds in GitHub Actions) | Minimum 60 seconds; exponential backoff on HTTP 429 |
+| Retry interval | 180 seconds (60–70s with jitter in GitHub Actions) | Minimum 60 seconds; `Retry-After` / exponential backoff on HTTP 429 |
 | Fault domains | Discovered from OCI | Script cycles all returned placements |
 
 Before relying on any free-tier allocation, check the current OCI Console cost estimate and

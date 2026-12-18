@@ -1,9 +1,10 @@
-"""Unit tests for provisioning retry and SMTP notification behaviour."""
+"""Unit tests for provisioning retry, reliability improvements, and SMTP notifications."""
 from __future__ import annotations
 
 import os
 import smtplib
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -14,11 +15,18 @@ try:
     import oci  # type: ignore  # noqa: F401
 except ModuleNotFoundError:
     class _ServiceError(Exception):
-        def __init__(self, status: int, code: str, message: str) -> None:
+        def __init__(self, status: int, code: str, headers: dict | None, message: str) -> None:
             super().__init__(message)
             self.status = status
             self.code = code
+            self.headers = headers or {}
             self.message = message
+
+    class _ConnectTimeout(Exception):
+        pass
+
+    class _RequestException(Exception):
+        pass
 
     class _UpdateInstanceDetails:
         def __init__(self, **kwargs):
@@ -28,8 +36,8 @@ except ModuleNotFoundError:
     _oci = types.ModuleType("oci")
     _oci.exceptions = types.SimpleNamespace(
         ServiceError=_ServiceError,
-        ConnectTimeout=ConnectionError,
-        RequestException=OSError,
+        ConnectTimeout=_ConnectTimeout,
+        RequestException=_RequestException,
     )
     _oci.retry = types.SimpleNamespace(NoneRetryStrategy=lambda: None)
     _oci.pagination = types.SimpleNamespace(
@@ -56,7 +64,22 @@ SMTP_ENV = {
     "SMTP_USERNAME": "sender@example.com",
     "SMTP_APP_PASSWORD": "test-app-password-not-real",
     "NOTIFY_TO_EMAIL": "recipient@example.com",
+    "RETRY_LOG_FILE": "",
 }
+
+
+def make_service_error(
+    status: int,
+    code: str,
+    message: str,
+    headers: dict[str, str] | None = None,
+) -> Exception:
+    try:
+        return retry_launch.oci.exceptions.ServiceError(status, code, headers or {}, message)
+    except TypeError:
+        err = retry_launch.oci.exceptions.ServiceError(status, code, message)
+        err.headers = headers or {}
+        return err
 
 
 def make_instance(
@@ -66,6 +89,8 @@ def make_instance(
     lifecycle_state: str = "RUNNING",
     freeform_tags: dict[str, str] | None = None,
     availability_domain: str = "xxxx:AP-MUMBAI-1-AD-1",
+    ocpus: float = 2.0,
+    memory_in_gbs: float = 12.0,
 ) -> types.SimpleNamespace:
     return types.SimpleNamespace(
         id=instance_id,
@@ -75,20 +100,38 @@ def make_instance(
         availability_domain=availability_domain,
         region="ap-mumbai-1",
         shape="VM.Standard.A1.Flex",
-        shape_config=types.SimpleNamespace(ocpus=2.0, memory_in_gbs=12.0),
+        shape_config=types.SimpleNamespace(ocpus=ocpus, memory_in_gbs=memory_in_gbs),
+    )
+
+
+def make_page(data: list[object]) -> types.SimpleNamespace:
+    return types.SimpleNamespace(
+        data=data,
+        status=200,
+        headers={},
+        request=None,
+        has_next_page=False,
+        next_page=None,
     )
 
 
 def make_ctx(
     instances: list[types.SimpleNamespace],
     public_ip: str | None = "203.0.113.10",
+    *,
+    interval: int = 60,
+    jitter: int = 10,
+    ip_poll_attempts: int = 1,
+    ip_poll_delay_seconds: float = 0.0,
 ) -> dict[str, object]:
     compute = mock.MagicMock()
-    compute.list_instances.return_value = types.SimpleNamespace(data=instances)
-    compute.list_vnic_attachments.return_value = types.SimpleNamespace(
-        data=[types.SimpleNamespace(vnic_id="ocid1.vnic.oc1.bom.example")] if public_ip else []
+    compute.list_instances.__name__ = "list_instances"
+    compute.list_vnic_attachments.__name__ = "list_vnic_attachments"
+    compute.list_instances.return_value = make_page(instances)
+    compute.list_vnic_attachments.return_value = make_page(
+        [types.SimpleNamespace(vnic_id="ocid1.vnic.oc1.bom.example")] if public_ip else []
     )
-    compute.launch_instance.side_effect = retry_launch.oci.exceptions.ServiceError(
+    compute.launch_instance.side_effect = make_service_error(
         500, "InternalError", "Out of host capacity."
     )
 
@@ -107,13 +150,20 @@ def make_ctx(
         "ocpus": 2.0,
         "memory_gb": 12.0,
         "boot_gb": 50,
-        "interval": 60,
+        "interval": interval,
+        "jitter": jitter,
+        "ip_poll_attempts": ip_poll_attempts,
+        "ip_poll_delay_seconds": ip_poll_delay_seconds,
         "image": types.SimpleNamespace(id="ocid1.image.oc1.bom.example"),
         "placements": ["xxxx:AP-MUMBAI-1-AD-1"],
+        "diagnostics": {},
     }
 
 
 class NotificationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        retry_launch.configure_file_logger("")
+
     def test_1_no_instance_exists_sends_no_email(self) -> None:
         ctx = make_ctx(instances=[])
         with mock.patch.dict(os.environ, SMTP_ENV, clear=False), mock.patch.object(
@@ -139,15 +189,37 @@ class NotificationTests(unittest.TestCase):
 
     def test_3_instance_running_without_public_ip_sends_no_email(self) -> None:
         instance = make_instance(lifecycle_state="RUNNING")
-        ctx = make_ctx(instances=[instance], public_ip=None)
+        ctx = make_ctx(instances=[instance], public_ip=None, ip_poll_attempts=3, ip_poll_delay_seconds=5.0)
         with mock.patch.dict(os.environ, SMTP_ENV, clear=False), mock.patch.object(
             retry_launch.smtplib, "SMTP"
-        ) as smtp_cls:
+        ) as smtp_cls, mock.patch.object(retry_launch.time, "sleep") as sleep_mock:
             result = retry_launch.one_round(ctx)
 
         self.assertEqual(result, "EXISTS")
+        self.assertEqual(sleep_mock.call_count, 2)
         smtp_cls.assert_not_called()
         ctx["compute"].update_instance.assert_not_called()
+
+    def test_public_ip_becomes_available_during_polling_triggers_email(self) -> None:
+        instance = make_instance(lifecycle_state="RUNNING")
+        ctx = make_ctx(instances=[instance], public_ip=None, ip_poll_attempts=3, ip_poll_delay_seconds=5.0)
+        ctx["compute"].list_vnic_attachments.side_effect = [
+            make_page([]),
+            make_page([types.SimpleNamespace(vnic_id="ocid1.vnic.oc1.bom.example")]),
+        ]
+        ctx["network"].get_vnic.return_value = types.SimpleNamespace(
+            data=types.SimpleNamespace(public_ip="203.0.113.99")
+        )
+
+        with mock.patch.dict(os.environ, SMTP_ENV, clear=False), mock.patch.object(
+            retry_launch.smtplib, "SMTP"
+        ) as smtp_cls, mock.patch.object(retry_launch.time, "sleep") as sleep_mock:
+            result = retry_launch.one_round(ctx)
+
+        self.assertEqual(result, "EXISTS")
+        sleep_mock.assert_called_once_with(5.0)
+        smtp_cls.assert_called_once()
+        ctx["compute"].update_instance.assert_called_once()
 
     def test_4_and_7_running_with_ip_sends_one_email_and_preserves_tags(self) -> None:
         existing_tags = {
@@ -272,6 +344,289 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual(ctx["compute"].update_instance.call_count, 1)
 
 
+class JitterAndRetryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        retry_launch.configure_file_logger("")
+
+    def test_jitter_never_below_60_and_within_bounds(self) -> None:
+        with mock.patch.object(retry_launch.random, "uniform", side_effect=[60.0, 65.4, 70.0]):
+            delays = [retry_launch.compute_jittered_interval(60, 10) for _ in range(3)]
+        for delay in delays:
+            self.assertGreaterEqual(delay, 60.0)
+            self.assertLessEqual(delay, 70.0)
+
+        for lo, hi in [(60, 25), (180, 10)]:
+            with mock.patch.object(retry_launch.random, "uniform", side_effect=lambda a, b: (a + b) / 2):
+                val = retry_launch.compute_jittered_interval(lo, hi)
+            self.assertGreaterEqual(val, 60.0)
+            self.assertLessEqual(val, lo + hi)
+
+    def test_180_second_max_runtime_respected(self) -> None:
+        ctx = make_ctx(instances=[], interval=60, jitter=10)
+        sleeps: list[float] = []
+        clock = [0.0]
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+        with mock.patch.dict(os.environ, {"RETRY_LOG_FILE": ""}, clear=False), mock.patch.object(
+            retry_launch, "load_dotenv"
+        ), mock.patch.object(
+            retry_launch, "validate_and_prepare", return_value=ctx
+        ), mock.patch.object(
+            retry_launch.random, "uniform", return_value=64.0
+        ), mock.patch.object(
+            retry_launch.time, "sleep", side_effect=fake_sleep
+        ), mock.patch.object(
+            retry_launch.time, "monotonic", side_effect=lambda: clock[0]
+        ), mock.patch.object(
+            sys, "argv", ["retry_launch.py", "--loop", "--max-runtime-seconds", "180"]
+        ):
+            rc = retry_launch.main()
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(sleeps, [64.0, 64.0, 52.0])
+        self.assertAlmostEqual(sum(sleeps), 180.0)
+        self.assertEqual(ctx["compute"].launch_instance.call_count, 3)
+
+    def test_retry_after_header_not_reduced_by_jitter(self) -> None:
+        self.assertEqual(retry_launch.parse_retry_after_seconds({"retry-after": "150"}), 150)
+        ctx = make_ctx(instances=[], interval=60, jitter=10)
+        ctx["compute"].launch_instance.side_effect = [
+            make_service_error(429, "TooManyRequests", "slow down", {"Retry-After": "150"}),
+            types.SimpleNamespace(data=make_instance(lifecycle_state="PROVISIONING")),
+        ]
+        sleeps: list[float] = []
+        clock = [0.0]
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+        with mock.patch.dict(os.environ, {"RETRY_LOG_FILE": ""}, clear=False), mock.patch.object(
+            retry_launch, "load_dotenv"
+        ), mock.patch.object(
+            retry_launch, "validate_and_prepare", return_value=ctx
+        ), mock.patch.object(
+            retry_launch.random, "uniform", side_effect=AssertionError("jitter must not run on 429")
+        ), mock.patch.object(
+            retry_launch.time, "sleep", side_effect=fake_sleep
+        ), mock.patch.object(
+            retry_launch.time, "monotonic", side_effect=lambda: clock[0]
+        ), mock.patch.object(
+            sys, "argv", ["retry_launch.py", "--loop", "--max-runtime-seconds", "180"]
+        ):
+            rc = retry_launch.main()
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(sleeps, [150.0])
+
+    def test_auth_and_quota_errors_do_not_enter_retry_loop(self) -> None:
+        for err in (
+            make_service_error(401, "NotAuthenticated", "Invalid signature"),
+            make_service_error(400, "LimitExceeded", "Quota exceeded"),
+        ):
+            ctx = make_ctx(instances=[], interval=60, jitter=10)
+            ctx["compute"].launch_instance.side_effect = err
+            with mock.patch.dict(os.environ, {"RETRY_LOG_FILE": ""}, clear=False), mock.patch.object(
+                retry_launch, "load_dotenv"
+            ), mock.patch.object(
+                retry_launch, "validate_and_prepare", return_value=ctx
+            ), mock.patch.object(
+                retry_launch.time, "sleep", side_effect=AssertionError("must not sleep on fatal error")
+            ), mock.patch.object(
+                sys, "argv", ["retry_launch.py", "--loop", "--max-runtime-seconds", "180"]
+            ):
+                rc = retry_launch.main()
+
+            self.assertEqual(rc, 1)
+            self.assertEqual(ctx["compute"].launch_instance.call_count, 1)
+
+
+class ReconciliationAndPreflightTests(unittest.TestCase):
+    def setUp(self) -> None:
+        retry_launch.configure_file_logger("")
+
+    def test_ambiguous_timeout_reconciles_existing_provisioning_no_duplicate(self) -> None:
+        provisioning = make_instance(lifecycle_state="PROVISIONING")
+        ctx = make_ctx(instances=[])
+        ctx["placements"] = ["AD-1", "AD-2"]
+        ctx["compute"].list_instances.side_effect = [
+            make_page([]),
+            make_page([provisioning]),
+        ]
+        ctx["compute"].launch_instance.side_effect = retry_launch.oci.exceptions.ConnectTimeout("timed out")
+
+        with mock.patch.dict(os.environ, SMTP_ENV, clear=False), mock.patch.object(
+            retry_launch.smtplib, "SMTP"
+        ) as smtp_cls:
+            result = retry_launch.one_round(ctx)
+
+        self.assertEqual(result, "EXISTS")
+        self.assertEqual(ctx["compute"].launch_instance.call_count, 1)
+        smtp_cls.assert_not_called()
+
+    def test_ambiguous_timeout_reconciles_existing_running_notifies_and_no_duplicate(self) -> None:
+        running = make_instance(lifecycle_state="RUNNING", freeform_tags={"env": "prod"})
+        ctx = make_ctx(instances=[], public_ip="203.0.113.55")
+        ctx["placements"] = ["AD-1", "AD-2"]
+        ctx["compute"].list_instances.side_effect = [
+            make_page([]),
+            make_page([running]),
+        ]
+        ctx["compute"].launch_instance.side_effect = retry_launch.oci.exceptions.RequestException("dropped")
+
+        with mock.patch.dict(os.environ, SMTP_ENV, clear=False), mock.patch.object(
+            retry_launch.smtplib, "SMTP"
+        ) as smtp_cls:
+            result = retry_launch.one_round(ctx)
+
+        self.assertEqual(result, "EXISTS")
+        self.assertEqual(ctx["compute"].launch_instance.call_count, 1)
+        smtp_cls.assert_called_once()
+        ctx["compute"].update_instance.assert_called_once()
+
+    def test_ambiguous_timeout_with_no_instance_allows_controlled_retry(self) -> None:
+        ctx = make_ctx(instances=[], interval=60, jitter=10)
+        ctx["compute"].list_instances.side_effect = [
+            make_page([]),
+            make_page([]),
+            make_page([]),
+        ]
+        ctx["compute"].launch_instance.side_effect = [
+            retry_launch.oci.exceptions.ConnectTimeout("timed out"),
+            types.SimpleNamespace(data=make_instance(lifecycle_state="PROVISIONING")),
+        ]
+        sleeps: list[float] = []
+        clock = [0.0]
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            clock[0] += seconds
+
+        with mock.patch.dict(os.environ, {"RETRY_LOG_FILE": ""}, clear=False), mock.patch.object(
+            retry_launch, "load_dotenv"
+        ), mock.patch.object(
+            retry_launch, "validate_and_prepare", return_value=ctx
+        ), mock.patch.object(
+            retry_launch.random, "uniform", return_value=62.0
+        ), mock.patch.object(
+            retry_launch.time, "sleep", side_effect=fake_sleep
+        ), mock.patch.object(
+            retry_launch.time, "monotonic", side_effect=lambda: clock[0]
+        ), mock.patch.object(
+            sys, "argv", ["retry_launch.py", "--loop", "--max-runtime-seconds", "180"]
+        ):
+            rc = retry_launch.main()
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(sleeps, [62.0])
+        self.assertEqual(ctx["compute"].launch_instance.call_count, 2)
+
+    def test_preflight_subnet_validation_and_quota_guard(self) -> None:
+        network = mock.MagicMock()
+        network.get_subnet.return_value = types.SimpleNamespace(
+            data=types.SimpleNamespace(
+                id="ocid1.subnet.oc1.bom.priv",
+                display_name="private-subnet",
+                cidr_block="10.0.1.0/24",
+                lifecycle_state="AVAILABLE",
+                prohibit_public_ip_on_vnic=True,
+                route_table_id=None,
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "prohibits public IPv4"):
+            retry_launch.validate_subnet(network, "ocid1.subnet.oc1.bom.priv")
+
+        network.get_subnet.return_value = types.SimpleNamespace(
+            data=types.SimpleNamespace(
+                id="ocid1.subnet.oc1.bom.pub",
+                display_name="public-subnet",
+                cidr_block="10.0.0.0/24",
+                lifecycle_state="AVAILABLE",
+                prohibit_public_ip_on_vnic=False,
+                route_table_id="ocid1.routetable.oc1.bom.1",
+            )
+        )
+        network.get_route_table.return_value = types.SimpleNamespace(
+            data=types.SimpleNamespace(
+                lifecycle_state="AVAILABLE",
+                route_rules=[
+                    types.SimpleNamespace(
+                        network_entity_id="ocid1.internetgateway.oc1.bom.1",
+                        destination="0.0.0.0/0",
+                        cidr_block="0.0.0.0/0",
+                    )
+                ],
+            )
+        )
+        subnet = retry_launch.validate_subnet(network, "ocid1.subnet.oc1.bom.pub")
+        self.assertEqual(subnet.display_name, "public-subnet")
+
+        # Confirmed missing 0.0.0.0/0 IGW route fails pre-flight.
+        network.get_route_table.return_value = types.SimpleNamespace(
+            data=types.SimpleNamespace(
+                lifecycle_state="AVAILABLE",
+                route_rules=[],
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "Internet Gateway"):
+            retry_launch.validate_subnet(network, "ocid1.subnet.oc1.bom.pub")
+
+        # Route-table API permission denial logs explicit unverified warning without claiming OK.
+        network.get_route_table.side_effect = make_service_error(
+            403, "NotAuthorized", "Authorization failed"
+        )
+        with mock.patch.object(retry_launch, "log") as log_mock:
+            retry_launch.validate_subnet(network, "ocid1.subnet.oc1.bom.pub")
+        logged = "\n".join(call.args[0] for call in log_mock.call_args_list)
+        self.assertIn("permission error", logged)
+        self.assertIn("unverified", logged)
+        self.assertNotIn("Subnet route table OK", logged)
+
+        # Quota guard refuses > 2 OCPU / 12 GB RAM.
+        with mock.patch.dict(
+            os.environ,
+            {
+                "RETRY_SUBNET_ID": "ocid1.subnet.oc1.bom.pub",
+                "RETRY_SSH_PUBLIC_KEY": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleTestKey",
+                "RETRY_OCPUS": "4",
+                "RETRY_MEMORY_GB": "24",
+            },
+            clear=False,
+        ), mock.patch.object(retry_launch, "load_oci_config", return_value={"tenancy": "t", "region": "ap-mumbai-1"}):
+            with self.assertRaisesRegex(ValueError, "RETRY_OCPUS"):
+                retry_launch.validate_and_prepare()
+
+    def test_github_step_summary_and_bounded_log_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            summary_file = Path(tmpdir) / "summary.md"
+            log_file = Path(tmpdir) / "retry.log"
+            retry_launch.configure_file_logger(str(log_file))
+            try:
+                retry_launch.log("Diagnostic test line without secrets")
+                with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary_file)}, clear=False):
+                    retry_launch.write_github_step_summary(
+                        {
+                            "display_name": "oci-a1-free-server",
+                            "outcome": "NO_CAPACITY",
+                            "capacity_available": "No",
+                            "lifecycle_state": "None",
+                            "attempts": 3,
+                            "next_scheduled_retry": "2026-12-18 06:02 UTC (cron: 2/5 * * * *)",
+                            "notification_status": "Pending",
+                        }
+                    )
+            finally:
+                retry_launch.configure_file_logger("")
+
+            self.assertIn("Diagnostic test line without secrets", log_file.read_text(encoding="utf-8"))
+            summary_text = summary_file.read_text(encoding="utf-8")
+            self.assertIn("NO_CAPACITY", summary_text)
+            self.assertIn("Retry Attempts | 3", summary_text)
+            self.assertIn("cron: 2/5 * * * *", summary_text)
+
+
 if __name__ == "__main__":
     unittest.main()
-
