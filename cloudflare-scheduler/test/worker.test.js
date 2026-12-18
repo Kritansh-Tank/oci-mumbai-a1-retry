@@ -4,7 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import worker, { STATE_KEY, runScheduler } from "../src/index.js";
+import worker, { PROVISIONING_LOCK_KEY, STATE_KEY, runScheduler } from "../src/index.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_DIR = path.resolve(__dirname, "..");
@@ -16,33 +16,43 @@ function stripJsoncComments(text) {
     .join("\n");
 }
 
-function createMemoryKv(initial = null) {
+function createMemoryKv(initial = null, initialLock = null) {
   const store = new Map();
+  const putOptions = new Map();
   if (initial !== null) {
     store.set(STATE_KEY, JSON.stringify(initial));
+  }
+  if (initialLock !== null) {
+    store.set(PROVISIONING_LOCK_KEY, JSON.stringify(initialLock));
   }
   let reads = 0;
   let writes = 0;
   let failGet = false;
   let failPut = false;
   let failPutOnWriteNumber = null;
+  const failGetKeys = new Set();
+  const failPutKeys = new Set();
 
   return {
     async get(key) {
       reads += 1;
-      if (failGet) throw new Error("Simulated KV read failure");
+      if (failGet || failGetKeys.has(key)) throw new Error(`Simulated KV read failure (${key})`);
       return store.get(key) ?? null;
     },
-    async put(key, value) {
+    async put(key, value, options) {
       writes += 1;
-      if (failPut || failPutOnWriteNumber === writes) {
-        throw new Error("Simulated KV write failure");
+      if (failPut || failPutKeys.has(key) || failPutOnWriteNumber === writes) {
+        throw new Error(`Simulated KV write failure (${key})`);
       }
       store.set(key, String(value));
+      putOptions.set(key, options ?? null);
     },
-    snapshot() {
-      const raw = store.get(STATE_KEY);
+    snapshot(key = STATE_KEY) {
+      const raw = store.get(key);
       return raw ? JSON.parse(raw) : null;
+    },
+    lastPutOptions(key = STATE_KEY) {
+      return putOptions.get(key) ?? null;
     },
     stats() {
       return { reads, writes };
@@ -52,6 +62,14 @@ function createMemoryKv(initial = null) {
     },
     setFailPut(v) {
       failPut = v;
+    },
+    setFailGetKey(key, enabled = true) {
+      if (enabled) failGetKeys.add(key);
+      else failGetKeys.delete(key);
+    },
+    setFailPutKey(key, enabled = true) {
+      if (enabled) failPutKeys.add(key);
+      else failPutKeys.delete(key);
     },
     setFailPutOnWrite(n) {
       failPutOnWriteNumber = n;
@@ -107,13 +125,20 @@ function baseEnv(kv, overrides = {}) {
 
 const DEFAULT_NOW = Date.parse("2026-12-18T12:00:00.000Z");
 
-test("wrangler.jsonc configures */5 cron, workers_dev=false, DISPATCH_ENABLED=false, and package has no runtime deps", () => {
+test("wrangler.jsonc configures */5 cron, workers_dev=false, a valid dispatch toggle, redirect protection, and package has no runtime deps", () => {
   const wranglerRaw = fs.readFileSync(path.join(PROJECT_DIR, "wrangler.jsonc"), "utf8");
   const wrangler = JSON.parse(stripJsoncComments(wranglerRaw));
   assert.equal(wrangler.name, "oci-a1-github-dispatcher");
   assert.equal(wrangler.workers_dev, false);
   assert.deepEqual(wrangler.triggers.crons, ["*/5 * * * *"]);
-  assert.equal(wrangler.vars.DISPATCH_ENABLED, "false");
+  assert.ok(
+    ["true", "false"].includes(wrangler.vars.DISPATCH_ENABLED),
+    "DISPATCH_ENABLED must be the string 'true' or 'false'",
+  );
+  assert.ok(
+    wrangler.compatibility_flags.includes("fetch_redirect_error"),
+    "fetch_redirect_error compatibility flag must be enabled",
+  );
   assert.equal(wrangler.kv_namespaces[0].binding, "SCHEDULER_STATE");
 
   const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_DIR, "package.json"), "utf8"));
@@ -595,7 +620,7 @@ test("default exported worker.scheduled uses ctx.waitUntil", async () => {
   const kv = createMemoryKv();
   const waited = [];
   const originalLog = console.log;
-  console.log = () => {};
+  console.log = () => { };
   try {
     await worker.scheduled(
       { cron: "*/5 * * * *", scheduledTime: DEFAULT_NOW },
@@ -1123,8 +1148,8 @@ test("after API backoff expires, tracked-run reconciliation resumes without clea
   const logger = createMemoryLogger();
   const calls = [];
 
-  // Tracked run has completed; reconciliation runs first, clears API failure state only,
-  // preserves dispatch failure tracking/backoff, and does NOT dispatch in this invocation.
+  // Tracked run has completed with success; reconciliation runs first, writes permanent lock,
+  // clears API failure state only, preserves dispatch failure tracking/backoff, and does NOT dispatch.
   const res1 = await runScheduler(
     { cron: "*/5 * * * *", scheduledTime: DEFAULT_NOW },
     baseEnv(kv),
@@ -1144,7 +1169,7 @@ test("after API backoff expires, tracked-run reconciliation resumes without clea
     }
   );
 
-  assert.equal(res1.action, "tracked_run_completed");
+  assert.equal(res1.action, "provisioning_locked");
   assert.equal(calls.length, 1);
   assert.equal(calls[0].method, "GET");
   assert.ok(calls[0].url.endsWith("/actions/runs/777456"));
@@ -1156,4 +1181,182 @@ test("after API backoff expires, tracked-run reconciliation resumes without clea
   assert.equal(state.dispatch_backoff_until, activeDispatchBackoff);
   assert.equal(state.last_dispatched_workflow_run_id, null);
   assert.equal(state.uncertain_dispatch_until, null);
+  assert.equal(kv.snapshot(PROVISIONING_LOCK_KEY).locked, true);
+});
+
+test("permanent provisioning lock: created on success without TTL, blocks future dispatches, and does not trigger on failed runs", async () => {
+  // 1. Failed tracked workflow does NOT create the lock and allows subsequent retry dispatch
+  const kvFail = createMemoryKv({ last_dispatched_workflow_run_id: 901001 });
+  const rFail = await runScheduler(
+    { cron: "*/5 * * * *", scheduledTime: DEFAULT_NOW },
+    baseEnv(kvFail),
+    {
+      fetch: async () =>
+        makeResponse(200, {
+          id: 901001,
+          status: "completed",
+          conclusion: "failure",
+          updated_at: "2026-12-18T11:59:00.000Z",
+          html_url: "https://github.com/Kritansh-Tank/oci-mumbai-a1-retry/actions/runs/901001",
+        }),
+      now: () => DEFAULT_NOW,
+      logger: createMemoryLogger(),
+    }
+  );
+  assert.equal(rFail.action, "tracked_run_completed");
+  assert.equal(kvFail.snapshot(PROVISIONING_LOCK_KEY), null);
+
+  const t5 = DEFAULT_NOW + 5 * 60_000;
+  const rRetry = await runScheduler(
+    { cron: "*/5 * * * *", scheduledTime: t5 },
+    baseEnv(kvFail),
+    {
+      fetch: async (_url, init) => {
+        if (init.method === "GET") return makeResponse(200, { workflow_runs: [] });
+        return makeResponse(200, {
+          workflow_run_id: 901002,
+          run_url: "https://api.github.com/repos/Kritansh-Tank/oci-mumbai-a1-retry/actions/runs/901002",
+          html_url: "https://github.com/Kritansh-Tank/oci-mumbai-a1-retry/actions/runs/901002",
+        });
+      },
+      now: () => t5,
+      logger: createMemoryLogger(),
+    }
+  );
+  assert.equal(rRetry.action, "dispatched");
+  assert.equal(rRetry.run_id, 901002);
+
+  // 2. Successful completion creates permanent lock without TTL
+  const t10 = DEFAULT_NOW + 10 * 60_000;
+  const logSuccess = createMemoryLogger();
+  const rSuccess = await runScheduler(
+    { cron: "*/5 * * * *", scheduledTime: t10 },
+    baseEnv(kvFail),
+    {
+      fetch: async () =>
+        makeResponse(200, {
+          id: 901002,
+          status: "completed",
+          conclusion: "success",
+          updated_at: "2026-12-18T12:09:00.000Z",
+          url: "https://api.github.com/repos/Kritansh-Tank/oci-mumbai-a1-retry/actions/runs/901002",
+          html_url: "https://github.com/Kritansh-Tank/oci-mumbai-a1-retry/actions/runs/901002",
+        }),
+      now: () => t10,
+      logger: logSuccess,
+    }
+  );
+  assert.equal(rSuccess.action, "provisioning_locked");
+  assert.equal(rSuccess.kv_writes, 2);
+  const lock = kvFail.snapshot(PROVISIONING_LOCK_KEY);
+  assert.equal(lock.locked, true);
+  assert.equal(lock.workflow_run_id, 901002);
+  assert.equal(lock.completed_at, "2026-12-18T12:09:00.000Z");
+  assert.equal(
+    lock.html_url,
+    "https://github.com/Kritansh-Tank/oci-mumbai-a1-retry/actions/runs/901002"
+  );
+  assert.equal(kvFail.lastPutOptions(PROVISIONING_LOCK_KEY), null);
+  assert.equal(
+    logSuccess.entries.some((e) => e.parsed.event === "PROVISIONING_LOCK_CREATED"),
+    true
+  );
+
+  // 3. Subsequent Cron invocations stay locked and make zero GitHub API calls
+  const t15 = DEFAULT_NOW + 15 * 60_000;
+  let fetchCalled = false;
+  const logLocked = createMemoryLogger();
+  const rLocked = await runScheduler(
+    { cron: "*/5 * * * *", scheduledTime: t15 },
+    baseEnv(kvFail),
+    {
+      fetch: async () => {
+        fetchCalled = true;
+        return makeResponse(200, {});
+      },
+      now: () => t15,
+      logger: logLocked,
+    }
+  );
+  assert.equal(rLocked.action, "skipped_provisioning_lock");
+  assert.equal(fetchCalled, false);
+  assert.equal(
+    logLocked.entries.some((e) => e.parsed.event === "PROVISIONING_LOCK_ACTIVE"),
+    true
+  );
+  assert.equal(kvFail.snapshot(PROVISIONING_LOCK_KEY).locked, true);
+});
+
+test("permanent provisioning lock: KV read failure and KV lock write failure fail closed safely", async () => {
+  // 1. Lock read failure blocks GitHub API calls and dispatch
+  const kvReadFail = createMemoryKv();
+  kvReadFail.setFailGetKey(PROVISIONING_LOCK_KEY, true);
+  let fetchRead = false;
+  const resReadFail = await runScheduler(
+    { cron: "*/5 * * * *", scheduledTime: DEFAULT_NOW },
+    baseEnv(kvReadFail),
+    {
+      fetch: async () => {
+        fetchRead = true;
+        return makeResponse(200, {});
+      },
+      now: () => DEFAULT_NOW,
+      logger: createMemoryLogger(),
+    }
+  );
+  assert.equal(resReadFail.action, "aborted_lock_read_failure");
+  assert.equal(fetchRead, false);
+
+  // 2. Lock write failure retains completed run ID and retries lock persistence on next Cron without dispatching
+  const kvWriteFail = createMemoryKv({ last_dispatched_workflow_run_id: 902001 });
+  kvWriteFail.setFailPutKey(PROVISIONING_LOCK_KEY, true);
+  let postCalled = false;
+  const resWriteFail = await runScheduler(
+    { cron: "*/5 * * * *", scheduledTime: DEFAULT_NOW },
+    baseEnv(kvWriteFail),
+    {
+      fetch: async (_url, init) => {
+        if (init.method === "POST") postCalled = true;
+        return makeResponse(200, {
+          id: 902001,
+          status: "completed",
+          conclusion: "success",
+          updated_at: "2026-12-18T11:59:00.000Z",
+          html_url: "https://github.com/Kritansh-Tank/oci-mumbai-a1-retry/actions/runs/902001",
+        });
+      },
+      now: () => DEFAULT_NOW,
+      logger: createMemoryLogger(),
+    }
+  );
+  assert.equal(resWriteFail.action, "lock_write_failed_retained_run");
+  assert.equal(postCalled, false);
+  assert.equal(kvWriteFail.snapshot().last_dispatched_workflow_run_id, 902001);
+  assert.equal(kvWriteFail.snapshot(PROVISIONING_LOCK_KEY), null);
+
+  // Next invocation succeeds in persisting lock once KV recovers (still never dispatches)
+  kvWriteFail.setFailPutKey(PROVISIONING_LOCK_KEY, false);
+  const t5 = DEFAULT_NOW + 5 * 60_000;
+  const resRecovered = await runScheduler(
+    { cron: "*/5 * * * *", scheduledTime: t5 },
+    baseEnv(kvWriteFail),
+    {
+      fetch: async (_url, init) => {
+        if (init.method === "POST") postCalled = true;
+        return makeResponse(200, {
+          id: 902001,
+          status: "completed",
+          conclusion: "success",
+          updated_at: "2026-12-18T11:59:00.000Z",
+          html_url: "https://github.com/Kritansh-Tank/oci-mumbai-a1-retry/actions/runs/902001",
+        });
+      },
+      now: () => t5,
+      logger: createMemoryLogger(),
+    }
+  );
+  assert.equal(resRecovered.action, "provisioning_locked");
+  assert.equal(postCalled, false);
+  assert.equal(kvWriteFail.snapshot().last_dispatched_workflow_run_id, null);
+  assert.equal(kvWriteFail.snapshot(PROVISIONING_LOCK_KEY).workflow_run_id, 902001);
 });

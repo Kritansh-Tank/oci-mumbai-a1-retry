@@ -385,7 +385,7 @@ class JitterAndRetryTests(unittest.TestCase):
         ):
             rc = retry_launch.main()
 
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, retry_launch.EXIT_RETRYABLE)
         self.assertEqual(sleeps, [64.0, 64.0, 52.0])
         self.assertAlmostEqual(sum(sleeps), 180.0)
         self.assertEqual(ctx["compute"].launch_instance.call_count, 3)
@@ -440,8 +440,120 @@ class JitterAndRetryTests(unittest.TestCase):
             ):
                 rc = retry_launch.main()
 
-            self.assertEqual(rc, 1)
+            self.assertEqual(rc, retry_launch.EXIT_ERROR)
             self.assertEqual(ctx["compute"].launch_instance.call_count, 1)
+
+    def test_exit_codes_for_outcomes_and_terminated_instances(self) -> None:
+        # 1. --check returns EXIT_SUCCESS (0)
+        ctx = make_ctx(instances=[], interval=60, jitter=10)
+        with mock.patch.dict(os.environ, {"RETRY_LOG_FILE": ""}, clear=False), mock.patch.object(
+            retry_launch, "load_dotenv"
+        ), mock.patch.object(
+            retry_launch, "validate_and_prepare", return_value=ctx
+        ), mock.patch.object(
+            sys, "argv", ["retry_launch.py", "--check"]
+        ):
+            self.assertEqual(retry_launch.main(), retry_launch.EXIT_SUCCESS)
+
+        # 2. --once with NO_CAPACITY, RATE_LIMITED, RETRY_LATER returns EXIT_RETRYABLE (3)
+        for side_effect in (
+            make_service_error(500, "InternalError", "Out of host capacity."),
+            make_service_error(429, "TooManyRequests", "Too many requests"),
+            retry_launch.oci.exceptions.ConnectTimeout("timed out"),
+        ):
+            ctx_retry = make_ctx(instances=[], interval=60, jitter=10)
+            ctx_retry["compute"].launch_instance.side_effect = side_effect
+            with mock.patch.dict(os.environ, {"RETRY_LOG_FILE": ""}, clear=False), mock.patch.object(
+                retry_launch, "load_dotenv"
+            ), mock.patch.object(
+                retry_launch, "validate_and_prepare", return_value=ctx_retry
+            ), mock.patch.object(
+                sys, "argv", ["retry_launch.py", "--once"]
+            ):
+                self.assertEqual(retry_launch.main(), retry_launch.EXIT_RETRYABLE)
+
+        # 3. Rate-limit backoff exceeding remaining loop runtime returns EXIT_RETRYABLE (3)
+        ctx_rl = make_ctx(instances=[], interval=60, jitter=10)
+        ctx_rl["compute"].launch_instance.side_effect = make_service_error(
+            429, "TooManyRequests", "slow down", {"Retry-After": "300"}
+        )
+        with mock.patch.dict(os.environ, {"RETRY_LOG_FILE": ""}, clear=False), mock.patch.object(
+            retry_launch, "load_dotenv"
+        ), mock.patch.object(
+            retry_launch, "validate_and_prepare", return_value=ctx_rl
+        ), mock.patch.object(
+            retry_launch.time, "monotonic", return_value=0.0
+        ), mock.patch.object(
+            retry_launch.time, "sleep", side_effect=AssertionError("should stop early without sleeping")
+        ), mock.patch.object(
+            sys, "argv", ["retry_launch.py", "--loop", "--max-runtime-seconds", "180"]
+        ):
+            self.assertEqual(retry_launch.main(), retry_launch.EXIT_RETRYABLE)
+
+        # 4. TERMINATED / TERMINATING instances are ignored and do NOT return EXISTS (0)
+        terminated = make_instance(lifecycle_state="TERMINATED")
+        terminating = make_instance(lifecycle_state="TERMINATING")
+        ctx_term = make_ctx(instances=[terminated, terminating], interval=60, jitter=10)
+        with mock.patch.dict(os.environ, {"RETRY_LOG_FILE": ""}, clear=False), mock.patch.object(
+            retry_launch, "load_dotenv"
+        ), mock.patch.object(
+            retry_launch, "validate_and_prepare", return_value=ctx_term
+        ), mock.patch.object(
+            sys, "argv", ["retry_launch.py", "--once"]
+        ):
+            rc = retry_launch.main()
+        self.assertEqual(rc, retry_launch.EXIT_RETRYABLE)
+        ctx_term["compute"].launch_instance.assert_called_once()
+
+        # 5. Ambiguous timeout reconciled to existing PROVISIONING instance returns EXIT_SUCCESS (0)
+        provisioning = make_instance(lifecycle_state="PROVISIONING")
+        ctx_reconciled = make_ctx(instances=[], interval=60, jitter=10)
+        ctx_reconciled["compute"].list_instances.side_effect = [
+            make_page([]),
+            make_page([provisioning]),
+        ]
+        ctx_reconciled["compute"].launch_instance.side_effect = retry_launch.oci.exceptions.ConnectTimeout("timeout")
+        with mock.patch.dict(os.environ, {"RETRY_LOG_FILE": ""}, clear=False), mock.patch.object(
+            retry_launch, "load_dotenv"
+        ), mock.patch.object(
+            retry_launch, "validate_and_prepare", return_value=ctx_reconciled
+        ), mock.patch.object(
+            sys, "argv", ["retry_launch.py", "--loop", "--max-runtime-seconds", "180"]
+        ):
+            self.assertEqual(retry_launch.main(), retry_launch.EXIT_SUCCESS)
+
+        # 6. Ambiguous timeout with no instance found expiring loop returns EXIT_RETRYABLE (3)
+        ctx_unreconciled = make_ctx(instances=[], interval=60, jitter=10)
+        ctx_unreconciled["compute"].launch_instance.side_effect = retry_launch.oci.exceptions.ConnectTimeout("timeout")
+        clock = [0.0]
+
+        def fake_sleep(sec: float) -> None:
+            clock[0] += sec
+
+        with mock.patch.dict(os.environ, {"RETRY_LOG_FILE": ""}, clear=False), mock.patch.object(
+            retry_launch, "load_dotenv"
+        ), mock.patch.object(
+            retry_launch, "validate_and_prepare", return_value=ctx_unreconciled
+        ), mock.patch.object(
+            retry_launch.random, "uniform", return_value=65.0
+        ), mock.patch.object(
+            retry_launch.time, "monotonic", side_effect=lambda: clock[0]
+        ), mock.patch.object(
+            retry_launch.time, "sleep", side_effect=fake_sleep
+        ), mock.patch.object(
+            sys, "argv", ["retry_launch.py", "--loop", "--max-runtime-seconds", "180"]
+        ):
+            self.assertEqual(retry_launch.main(), retry_launch.EXIT_RETRYABLE)
+
+        # 7. Pre-flight ValueError returns EXIT_CONFIG_ERROR (2)
+        with mock.patch.dict(os.environ, {"RETRY_LOG_FILE": ""}, clear=False), mock.patch.object(
+            retry_launch, "load_dotenv"
+        ), mock.patch.object(
+            retry_launch, "validate_and_prepare", side_effect=ValueError("bad config")
+        ), mock.patch.object(
+            sys, "argv", ["retry_launch.py", "--loop", "--max-runtime-seconds", "180"]
+        ):
+            self.assertEqual(retry_launch.main(), retry_launch.EXIT_CONFIG_ERROR)
 
 
 class ReconciliationAndPreflightTests(unittest.TestCase):
@@ -614,7 +726,7 @@ class ReconciliationAndPreflightTests(unittest.TestCase):
                             "capacity_available": "No",
                             "lifecycle_state": "None",
                             "attempts": 3,
-                            "next_scheduled_retry": "2026-12-18 06:02 UTC (cron: 2/5 * * * *)",
+                            "next_scheduled_retry": "2026-12-18 06:05 UTC (cron: */5 * * * *)",
                             "notification_status": "Pending",
                         }
                     )
@@ -625,7 +737,7 @@ class ReconciliationAndPreflightTests(unittest.TestCase):
             summary_text = summary_file.read_text(encoding="utf-8")
             self.assertIn("NO_CAPACITY", summary_text)
             self.assertIn("Retry Attempts | 3", summary_text)
-            self.assertIn("cron: 2/5 * * * *", summary_text)
+            self.assertIn("cron: */5 * * * *", summary_text)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@
  */
 
 export const STATE_KEY = "scheduler-state";
+export const PROVISIONING_LOCK_KEY = "provisioning-complete";
 export const ACTIVE_RUN_STATUSES = new Set([
   "queued",
   "in_progress",
@@ -344,6 +345,29 @@ async function writeSchedulerState(kv, state, ttlSeconds) {
   await kv.put(STATE_KEY, JSON.stringify(state), { expirationTtl: ttlSeconds });
 }
 
+async function readProvisioningLock(kv) {
+  if (!kv || typeof kv.get !== "function") {
+    throw new Error("KV namespace binding SCHEDULER_STATE is not configured.");
+  }
+  const raw = await kv.get(PROVISIONING_LOCK_KEY);
+  if (raw === null || raw === undefined || raw === "") {
+    return null;
+  }
+  const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("Corrupt provisioning lock record in KV.");
+  }
+  return parsed;
+}
+
+async function writeProvisioningLock(kv, lockRecord) {
+  if (!kv || typeof kv.put !== "function") {
+    throw new Error("KV namespace binding SCHEDULER_STATE is not configured.");
+  }
+  // Intentionally omit expirationTtl so the provisioning-success lock persists permanently.
+  await kv.put(PROVISIONING_LOCK_KEY, JSON.stringify(lockRecord));
+}
+
 function evaluateStaleRun(run, state, config, nowMs, executedAt, logger) {
   if (!run || run.status !== "queued") {
     return false;
@@ -522,6 +546,40 @@ export async function runScheduler(controller, env, deps = {}) {
 
   const baseRepoUrl = `https://api.github.com/repos/${config.owner}/${config.repo}`;
 
+  // Step 4b: Check permanent provisioning-success lock before any GitHub API call or dispatch
+  let provisioningLock = null;
+  try {
+    provisioningLock = await readProvisioningLock(env.SCHEDULER_STATE);
+  } catch (err) {
+    emitLog(logger, "error", {
+      event: "PROVISIONING_LOCK_READ_FAILED",
+      cron,
+      scheduled_at: scheduledAt,
+      executed_at: executedAt,
+      error: err?.message || "Failed to read provisioning lock",
+    });
+    return { action: "aborted_lock_read_failure", kv_writes: kvWrites };
+  }
+
+  if (provisioningLock && provisioningLock.locked === true) {
+    await saveStateOnce();
+    emitLog(logger, "log", {
+      event: "PROVISIONING_LOCK_ACTIVE",
+      cron,
+      scheduled_at: scheduledAt,
+      executed_at: executedAt,
+      workflow_run_id: provisioningLock.workflow_run_id || null,
+      completed_at: provisioningLock.completed_at || null,
+      html_url: provisioningLock.html_url || null,
+      note: "Permanent provisioning-success lock is active; skipping GitHub dispatch.",
+    });
+    return {
+      action: "skipped_provisioning_lock",
+      run_id: provisioningLock.workflow_run_id || null,
+      kv_writes: kvWrites,
+    };
+  }
+
   // Step 5: Respect GitHub GET API backoff before making any GitHub GET or dispatch request
   const apiBackoffMs = parseIsoMs(state.api_backoff_until);
   if (apiBackoffMs !== null && nowMs < apiBackoffMs) {
@@ -628,22 +686,65 @@ export async function runScheduler(controller, env, deps = {}) {
     state.last_workflow_conclusion = trackedRun.conclusion ?? null;
 
     if (trackedRun.status === "completed") {
+      if (trackedRun.conclusion === "success") {
+        const lockRecord = {
+          locked: true,
+          completed_at: trackedRun.updated_at || executedAt,
+          recorded_at: executedAt,
+          workflow_run_id: trackedRun.id,
+          run_url: trackedRun.url || `${baseRepoUrl}/actions/runs/${trackedRun.id}`,
+          html_url: trackedRun.html_url || null,
+          workflow_file: config.workflowFile,
+          ref: config.ref,
+          note: "Oracle Always Free A1.Flex provisioning succeeded (launch accepted or existing instance confirmed). Does not indicate Immich is installed.",
+        };
+        try {
+          await writeProvisioningLock(env.SCHEDULER_STATE, lockRecord);
+          kvWrites += 1;
+        } catch (err) {
+          // Retain last_dispatched_workflow_run_id so the next Cron invocation retries lock persistence.
+          state.last_dispatched_workflow_run_id = trackedRun.id;
+          state.last_error_code = "KV_LOCK_WRITE_FAILED";
+          state.last_error_at = executedAt;
+          emitLog(logger, "error", {
+            event: "PROVISIONING_LOCK_WRITE_FAILED",
+            run_id: trackedRun.id,
+            error: err?.message || "Failed to write provisioning lock",
+          });
+          await saveStateOnce();
+          return {
+            action: "lock_write_failed_retained_run",
+            run_id: trackedRun.id,
+            kv_writes: kvWrites,
+          };
+        }
+
+        state.last_dispatched_workflow_run_id = null;
+        state.uncertain_dispatch_until = null;
+        state.last_stale_run_warning_at = null;
+        state.last_completed_at = trackedRun.updated_at || executedAt;
+        emitLog(logger, "log", {
+          event: "PROVISIONING_LOCK_CREATED",
+          run_id: trackedRun.id,
+          completed_at: lockRecord.completed_at,
+          html_url: lockRecord.html_url,
+          note: "Tracked workflow succeeded; permanent provisioning lock persisted without TTL.",
+        });
+        await saveStateOnce();
+        return { action: "provisioning_locked", run_id: trackedRun.id, kv_writes: kvWrites };
+      }
+
       state.last_dispatched_workflow_run_id = null;
       state.uncertain_dispatch_until = null;
       state.last_stale_run_warning_at = null;
       state.last_completed_at = trackedRun.updated_at || executedAt;
-
-      const level = trackedRun.conclusion === "success" ? "log" : "warn";
-      emitLog(logger, level, {
+      emitLog(logger, "warn", {
         event: "TRACKED_RUN_COMPLETED",
         run_id: trackedRun.id,
         conclusion: trackedRun.conclusion ?? "unknown",
         updated_at: trackedRun.updated_at || executedAt,
         html_url: trackedRun.html_url || null,
-        note:
-          trackedRun.conclusion === "success"
-            ? "Run completed; next Cron invocation will evaluate whether another dispatch is needed."
-            : "Workflow completed without success; inspect logs rather than assuming Oracle host capacity caused failure.",
+        note: "Workflow completed without success; permanent lock not created so the next Cron invocation may retry.",
       });
       await saveStateOnce();
       return { action: "tracked_run_completed", run_id: trackedRun.id, kv_writes: kvWrites };

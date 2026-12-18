@@ -2,8 +2,8 @@
 """Safely retry an Oracle Cloud Always Free A1.Flex launch in ap-mumbai-1.
 
 Default behaviour: one provisioning round (one request per discovered AD; OCI selects the fault domain).
-Use --loop for a local continuous retry loop. GitHub Actions uses --once on a
-schedule, so your laptop does not need to stay powered on.
+Use --loop for continuous retrying locally or with a bounded runtime.
+GitHub Actions uses --loop --max-runtime-seconds 180.
 
 This tool never intentionally requests more than 2 OCPUs / 12 GB RAM and never
 uses the original repository's paid oversize-then-resize strategy.
@@ -46,6 +46,11 @@ DEFAULT_IP_POLL_DELAY_SECONDS = 5.0
 EMAIL_NOTIFIED_TAG_KEY = "email-notification-sent"
 OCI_COMPUTE_CONSOLE_URL = "https://cloud.oracle.com/compute/instances"
 EMAIL_SUBJECT = "Oracle Cloud VM Successfully Provisioned \u2013 Mumbai"
+EXIT_SUCCESS = 0
+EXIT_ERROR = 1
+EXIT_CONFIG_ERROR = 2
+EXIT_RETRYABLE = 3
+EXIT_INTERRUPTED = 130
 _FILE_LOGGER: logging.Logger | None = None
 
 
@@ -200,7 +205,8 @@ def existing_named_instance(compute: Any, tenancy_id: str, display_name: str) ->
         compute.list_instances, tenancy_id
     ).data
     for item in instances:
-        if item.display_name == display_name and item.lifecycle_state not in ("TERMINATED", "TERMINATING"):
+        state = str(getattr(item, "lifecycle_state", "") or "").upper()
+        if item.display_name == display_name and state not in ("TERMINATED", "TERMINATING"):
             return item
     return None
 
@@ -514,12 +520,12 @@ def validate_subnet(network: Any, subnet_id: str) -> Any:
 
 
 def next_cron_run_utc(now_utc: datetime | None = None) -> str:
-    """Return the next UTC timestamp matching workflow schedule '2/5 * * * *'."""
+    """Return the next UTC timestamp matching Cloudflare Cron schedule '*/5 * * * *'."""
     now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     candidate = now.replace(second=0, microsecond=0) + timedelta(minutes=1)
-    while (candidate.minute - 2) % 5 != 0:
+    while candidate.minute % 5 != 0:
         candidate += timedelta(minutes=1)
-    return candidate.strftime("%Y-%m-%d %H:%M UTC (cron: 2/5 * * * *)")
+    return candidate.strftime("%Y-%m-%d %H:%M UTC (cron: */5 * * * *)")
 
 
 def write_github_step_summary(summary: dict[str, Any]) -> None:
@@ -828,7 +834,7 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="Validate OCI credentials, region, subnet, image, and quota; do not launch.")
     mode.add_argument("--loop", action="store_true", help="Keep retrying locally until an instance is created or one already exists.")
-    parser.add_argument("--once", action="store_true", help="Run one placement round (default; used by GitHub Actions).")
+    parser.add_argument("--once", action="store_true", help="Run one placement round (default when neither --check nor --loop is selected).")
     parser.add_argument(
         "--max-runtime-seconds",
         type=int,
@@ -859,17 +865,17 @@ def main() -> int:
         log(f"CONFIGURATION ERROR: {exc}")
         summary["outcome"] = "CONFIGURATION_ERROR"
         write_github_step_summary(summary)
-        return 2
+        return EXIT_CONFIG_ERROR
     except oci.exceptions.ServiceError as exc:
         log(f"OCI PRE-FLIGHT ERROR [{exc.status} / {exc.code}]: {exc.message}")
         summary["outcome"] = "PRE_FLIGHT_ERROR"
         write_github_step_summary(summary)
-        return 2
+        return EXIT_CONFIG_ERROR
     except Exception as exc:
         log(f"PRE-FLIGHT ERROR: {type(exc).__name__}: {exc}")
         summary["outcome"] = "PRE_FLIGHT_ERROR"
         write_github_step_summary(summary)
-        return 2
+        return EXIT_CONFIG_ERROR
 
     summary["display_name"] = ctx["display_name"]
     if args.check:
@@ -877,7 +883,7 @@ def main() -> int:
         summary["outcome"] = "CHECK_PASSED"
         summary["capacity_available"] = "N/A (--check)"
         write_github_step_summary(summary)
-        return 0
+        return EXIT_SUCCESS
 
     loop_started = time.monotonic()
     deadline_monotonic = (
@@ -894,8 +900,8 @@ def main() -> int:
         summary["capacity_available"] = diag.get("capacity_available", summary["capacity_available"])
         summary["lifecycle_state"] = diag.get("lifecycle_state", summary["lifecycle_state"])
         summary["notification_status"] = diag.get("notification_status", summary["notification_status"])
-        if outcome == "EXISTS" and summary["lifecycle_state"] == "RUNNING":
-            summary["next_scheduled_retry"] = "Not needed (instance RUNNING)"
+        if outcome in ("CREATED", "EXISTS"):
+            summary["next_scheduled_retry"] = "Not needed (instance provisioned)"
         write_github_step_summary(summary)
         return exit_code
 
@@ -905,14 +911,14 @@ def main() -> int:
         result = one_round(ctx)
         log(f"[Attempt #{attempt}] Round outcome: {result}")
         if result in ("CREATED", "EXISTS"):
-            return _finalize(0, result)
+            return _finalize(EXIT_SUCCESS, result)
         if result == "ERROR":
-            return _finalize(1, result)
+            return _finalize(EXIT_ERROR, result)
         if not args.loop:
             if result == "RATE_LIMITED":
                 log("Stopping this run; try again on the next scheduled run or after the configured wait.")
-            # Capacity exhaustion and transient rate limiting are expected; the next scheduled run retries.
-            return _finalize(0, result)
+            # Retryable outcomes exit nonzero so GitHub Actions does not report unprovisioned runs as success.
+            return _finalize(EXIT_RETRYABLE, result)
 
         if result == "RATE_LIMITED":
             rate_limit_streak += 1
@@ -929,14 +935,14 @@ def main() -> int:
         if deadline_monotonic is not None:
             remaining = deadline_monotonic - time.monotonic()
             if remaining <= 0:
-                log("Retry window elapsed. Stopping this run.")
-                return _finalize(0, result)
+                log("Retry window elapsed without provisioning an instance. Exiting with retryable status.")
+                return _finalize(EXIT_RETRYABLE, result)
             if result == "RATE_LIMITED" and base_sleep > remaining:
                 log(
                     f"Required rate-limit backoff ({base_sleep:.1f}s) exceeds remaining retry window "
-                    f"({remaining:.1f}s). Stopping this run without retrying early."
+                    f"({remaining:.1f}s). Stopping this run with retryable status."
                 )
-                return _finalize(0, result)
+                return _finalize(EXIT_RETRYABLE, result)
             sleep_seconds = min(base_sleep, remaining)
         else:
             sleep_seconds = base_sleep
@@ -957,10 +963,10 @@ def main() -> int:
             time.sleep(sleep_seconds)
         except KeyboardInterrupt:
             log("Stopped by user.")
-            return _finalize(130, "INTERRUPTED")
+            return _finalize(EXIT_INTERRUPTED, "INTERRUPTED")
         if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-            log("Retry window elapsed. Stopping this run.")
-            return _finalize(0, result)
+            log("Retry window elapsed without provisioning an instance. Exiting with retryable status.")
+            return _finalize(EXIT_RETRYABLE, result)
 
 
 if __name__ == "__main__":

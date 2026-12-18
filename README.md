@@ -1,77 +1,88 @@
-# Oracle Cloud Always Free A1.Flex retry — Mumbai
+# Oracle Cloud Always Free A1.Flex Auto-Provisioner — Mumbai
 
-This is a Mumbai-specific adaptation of the uploaded `oci-freetier-retry` project.
-It attempts to create one `VM.Standard.A1.Flex` instance in the tenancy's home region,
-rotating through all availability-domain / fault-domain placements returned by OCI.
+Automated Oracle Cloud Infrastructure (OCI) Always Free `VM.Standard.A1.Flex` provisioning system targeting Mumbai (`ap-mumbai-1`), intended to provide an Ubuntu 24.04 ARM64 cloud host for Immich and other Docker services.
 
-## Safety changes from the uploaded project
+> **Important:** This repository only provisions the OCI virtual machine. It does **not** install Docker or Immich automatically—you install those yourself after connecting to the provisioned VM over SSH. Also, automated retries do **not** create Oracle host capacity; they only send legitimate launch requests when OCI has available capacity.
 
-- Removed `deploy_teamspeak.py`. It deliberately created a **3 OCPU / 18 GB** instance
-  above this tenancy's known 2 OCPU / 12 GB allowance before resizing. That can incur charges.
-- Removed the São Paulo availability-domain, subnet and Ubuntu image references.
-- Uses `ap-mumbai-1` only and checks that this is still the tenancy home region.
-- Defaults to **2 OCPU / 12 GB RAM / 50 GB boot volume**.
-- Hard-stops if someone changes the CPU, RAM or boot disk above the configured free-tier safeguards.
-- Dynamically discovers available Mumbai availability domains and fault domains.
-- Dynamically discovers the latest AVAILABLE Canonical Ubuntu 24.04 image compatible with A1.Flex,
-  unless `OCI_IMAGE_ID` is explicitly supplied.
-- Checks for an existing instance with the configured display name and checks current A1 quota
-  usage before launching; it will not intentionally create a duplicate.
-- Uses a 180-second retry interval in local loop mode (with ±`RETRY_JITTER_SECONDS` random jitter and exponential backoff/`Retry-After` handling on OCI HTTP 429 responses). The GitHub Actions workflow retries every 60–70 seconds (60s base + 10s jitter) within a 180-second window on a `2/5 * * * *` schedule, so your laptop does not need to stay on.
-- Does not use the original paid oversize-then-resize workaround.
+## Target configuration & safety guardrails
 
-**Important:** an automated retry does not create capacity. It only makes another legitimate
-launch request when OCI has capacity. Oracle documents `Out of host capacity` as a physical
-capacity shortage for the requested shape and placement.
+| Setting | Configured Value | Safeguard / Notes |
+|---|---|---|
+| Region / Home Region Key | `ap-mumbai-1` / `BOM` | Verified against tenancy home region on every pre-flight |
+| Instance Display Name | `oci-a1-free-server` | Used for duplicate-instance detection |
+| Compute Shape | `VM.Standard.A1.Flex` | Fixed in `retry_launch.py` |
+| CPU / RAM | `2` OCPU / `12` GB RAM | Hard-capped in `retry_launch.py` (`MAX_OCPUS=2.0`, `MAX_MEMORY_GB=12.0`) |
+| Boot Volume | `50` GB | Configured in workflow/env (`MAX_BOOT_VOLUME_GB=200` hard ceiling) |
+| Operating System | Canonical Ubuntu `24.04` ARM64 | Auto-discovered and verified compatible with `VM.Standard.A1.Flex` |
+| Fault Domain | Automatic | Omitted intentionally so OCI chooses the best available fault domain |
 
-## 1. Prepare OCI API signing credentials
+### Safety changes from the original `oci-freetier-retry` project
 
-The script uses the OCI Python SDK and your existing `~/.oci/config` file.
-It does not use your Oracle console password.
+- Removed `deploy_teamspeak.py`, which deliberately created a **3 OCPU / 18 GB** instance above this tenancy's known 2 OCPU / 12 GB allowance before resizing (which can incur charges).
+- Removed São Paulo availability-domain, subnet, and Ubuntu image references; locked execution to `ap-mumbai-1` (`BOM`).
+- Hard-stops if CPU, RAM, or boot volume exceed configured Always Free safeguards.
+- Validates the configured Mumbai public subnet (`AVAILABLE`, `prohibit_public_ip_on_vnic=False`, `AVAILABLE` route table, and a `0.0.0.0/0` Internet Gateway route).
+- Checks for an existing active instance named `oci-a1-free-server` and checks current A1 quota usage before launching.
+- Uses a 180-second default interval locally and a 60–70 second jittered interval inside GitHub Actions' 180-second loop window, with HTTP 429 exponential backoff and `Retry-After` support.
 
-In OCI Console, open your user profile → **API Keys**. If you already configured an API signing
-key for OCI CLI, reuse the same config and key. Otherwise, add an API key and download the
-private PEM file. Keep that private key secret; never upload it to this repository.
+---
 
-The selected config profile must have:
+## Architecture
+
+```text
+Cloudflare Cron Trigger (*/5 * * * * UTC)
+  └─▶ Cloudflare Worker (oci-a1-github-dispatcher, workers_dev=false)
+        ├─ Reads/writes state in Workers KV (SCHEDULER_STATE, key: scheduler-state)
+        └─ GitHub REST API (X-GitHub-Api-Version: 2026-03-10)
+              └─▶ workflow_dispatch (trigger_source=cloudflare-worker)
+                    └─▶ GitHub Actions (.github/workflows/oracle-a1-retry.yml)
+                          └─▶ retry_launch.py (--loop --max-runtime-seconds 180)
+                                └─▶ Oracle Cloud ap-mumbai-1 (VM.Standard.A1.Flex)
+```
+
+1. **Cloudflare Workers Cron Trigger:** Invokes [cloudflare-scheduler/src/index.js](cloudflare-scheduler/src/index.js) every 5 minutes (`*/5 * * * *` UTC).
+2. **Workers KV State (`SCHEDULER_STATE`):** Stores a 30-day TTL JSON record (`scheduler-state`) tracking heartbeats, missed-trigger gaps (`> 7` minutes), `last_dispatched_workflow_run_id`, separate `api_backoff_until` vs `dispatch_backoff_until`, failure counters (`consecutive_api_failures`, `consecutive_dispatch_failures`), `uncertain_dispatch_until`, and throttled stale-run warnings—plus a permanent (no-TTL) `provisioning-complete` lock key once a tracked workflow completes with `conclusion: "success"`, using at most 1–2 KV writes per invocation.
+3. **GitHub REST API Dispatch & Reconciliation:** Before dispatching `oracle-a1-retry.yml` on `main`, the Worker checks the permanent `provisioning-complete` lock, checks any tracked run (`GET /actions/runs/{run_id}`), and scans workflow runs across all trigger types via bounded, validated `Link`-header pagination (`GET /actions/workflows/oracle-a1-retry.yml/runs?branch=main&per_page=100`). If a run is active (`queued`, `in_progress`, `waiting`, `requested`, `pending`), dispatch is skipped. Before `POST .../dispatches`, it persists an uncertainty cooldown (`15` minutes minimum) so timeouts, network errors, HTTP `408`, HTTP `5xx`, or missing `workflow_run_id` responses are reconciled before another `POST` is allowed. When a tracked run finishes with `conclusion: "success"`, the Worker writes `provisioning-complete` without a TTL so future Cron invocations skip dispatching.
+4. **GitHub Actions Workflow:** [oracle-a1-retry.yml](.github/workflows/oracle-a1-retry.yml) configures OCI signing credentials from GitHub Secrets, runs `retry_launch.py --loop --max-runtime-seconds 180`, and writes `Trigger source` plus a provisioning summary to `$GITHUB_STEP_SUMMARY`.
+5. **Python OCI SDK Script ([retry_launch.py](retry_launch.py)):**
+   - **Instance detection & duplicate prevention:** Queries `list_instances` for an active (non-`TERMINATED`/`TERMINATING`) instance named `oci-a1-free-server` before launching and reconciles OCI state immediately after ambiguous launch exceptions (`ConnectTimeout`, `RequestException`, `TimeoutError`, `ConnectionError`).
+   - **Idempotency & retries:** Sends a fresh `opc_retry_token` per placement attempt with `NoneRetryStrategy()`, sleeps `60–70` seconds (`RETRY_INTERVAL_SECONDS=60` ± `RETRY_JITTER_SECONDS=10`, 60s hard floor) on capacity exhaustion, and backs off exponentially (honoring `Retry-After`) on HTTP 429.
+   - **Public IP polling & notification:** Once `RUNNING`, polls VNIC attachments (`RETRY_IP_POLL_ATTEMPTS=3`, `RETRY_IP_POLL_DELAY_SECONDS=5`) for a verified IPv4 address, sends one Gmail STARTTLS email, and tags the instance `email-notification-sent=true` while preserving existing freeform tags.
+
+---
+
+## 1. Prepare OCI credentials, subnet & SSH key
+
+### A. OCI API signing credentials
+The script uses the OCI Python SDK (`oci>=2.195.0,<3.0.0` in [requirements.txt](requirements.txt)) and `~/.oci/config`. It does not use your Oracle console password.
+
+In OCI Console, open **Profile → User Settings → API Keys**, add or reuse an API key, and download the private PEM file (keep it secret; never commit or upload it). Your `~/.oci/config` profile (`DEFAULT` by default) must contain:
 
 - `user` — your OCI user OCID
 - `fingerprint` — API key fingerprint
 - `tenancy` — tenancy OCID
 - `region=ap-mumbai-1`
 - `key_file` — path to the API private key PEM
+- `pass_phrase` — only if your PEM key is encrypted
 
-For an encrypted PEM, the config can also contain `pass_phrase`.
+### B. Mumbai public subnet OCID
+In OCI Console (`ap-mumbai-1`): **Networking → Virtual Cloud Networks → your Mumbai VCN → Subnets → Public Subnet → OCID**.
 
-## 2. Find your Mumbai subnet OCID
+The subnet must be `AVAILABLE`, allow public IPv4 addresses (`prohibit_public_ip_on_vnic=False`), and have an `AVAILABLE` route table with a `0.0.0.0/0` route to an Internet Gateway.
 
-Use the existing VCN you created earlier:
-
-**Networking → Virtual Cloud Networks → your Mumbai VCN → Subnets → Public Subnet → OCID**.
-
-The subnet must be in `ap-mumbai-1` and should have internet connectivity / a route to an
-Internet Gateway if you want the new VM to have public internet access. Do not paste a subnet
-OCID from another region.
-
-## 3. Create an SSH key pair
-
-On Windows PowerShell:
-
+### C. SSH key pair (Windows PowerShell)
 ```powershell
 ssh-keygen -t ed25519 -f "$env:USERPROFILE\.ssh\oracle-immich"
 ```
 
-This creates:
+- `oracle-immich` — **private key** (keep strictly on your local computer).
+- `oracle-immich.pub` — **public key** (passed via `RETRY_SSH_PUBLIC_KEY` or `RETRY_SSH_PUBKEY_PATH`).
 
-- `oracle-immich` — **private key**; keep it on your own computer.
-- `oracle-immich.pub` — public key; this is what the VM receives.
+---
 
-Copy the complete one-line contents of `oracle-immich.pub` for `RETRY_SSH_PUBLIC_KEY`.
-Never put the private key in `.env`, GitHub Secrets, or this repository.
+## 2. Local setup & usage (Windows PowerShell)
 
-## 4. Local run (Windows)
-
-Extract the ZIP, open PowerShell in the extracted folder, then:
+Open PowerShell in the repository root (`oci-mumbai-a1-retry`):
 
 ```powershell
 py -m venv .venv
@@ -81,142 +92,197 @@ Copy-Item .env.example .env
 notepad .env
 ```
 
-Fill `RETRY_SUBNET_ID` and `RETRY_SSH_PUBLIC_KEY` in `.env`. The script automatically discovers
-an AVAILABLE Ubuntu 24.04 image compatible with A1.Flex in Mumbai. If discovery fails, set
-`OCI_IMAGE_ID` to the image OCID selected in the Mumbai Console for an **ARM/aarch64** Ubuntu
-image compatible with `VM.Standard.A1.Flex`.
+Fill in `RETRY_SUBNET_ID` and `RETRY_SSH_PUBLIC_KEY` (or `RETRY_SSH_PUBKEY_PATH`) in `.env`. See [.env.example](.env.example) for optional settings (`OCI_IMAGE_ID`, `RETRY_JITTER_SECONDS`, `RETRY_IP_POLL_ATTEMPTS`, `RETRY_IP_POLL_DELAY_SECONDS`, `RETRY_LOG_FILE`, and `SMTP_*` / `NOTIFY_*`).
 
-First run a no-launch diagnostic:
+Inspect CLI options:
+
+```powershell
+python retry_launch.py --help
+```
+
+Run the safe read-only pre-flight check (authenticates, validates home region `BOM`, validates subnet + Internet Gateway route, checks image compatibility, and verifies A1 quota without launching):
 
 ```powershell
 python retry_launch.py --check
 ```
 
-Then make one placement round:
+Local retry options:
 
-```powershell
-python retry_launch.py --once
-```
-
-To run a continuous loop locally (the computer must remain awake and connected):
-
-```powershell
-python retry_launch.py --loop
-```
-
-Stop with `Ctrl+C`. The default loop interval is 180 seconds; the script refuses intervals
-below 60 seconds.
-
-## 5. Run from GitHub Actions & Cloudflare Workers Cron
-
-### Architecture overview
-Provisioning runs in GitHub Actions (`retry_launch.py`), while scheduling can be driven reliably every 5 minutes by the Cloudflare Worker in [cloudflare-scheduler/](cloudflare-scheduler/README.md):
-
-```text
-Cloudflare Cron (*/5 * * * * UTC) ─▶ Cloudflare Worker (KV state + GitHub API checks)
-  └─▶ GitHub workflow_dispatch (trigger_source=cloudflare-worker) ─▶ retry_launch.py ─▶ OCI ap-mumbai-1
-```
-
-- **Phase A (current default):** `DISPATCH_ENABLED="false"` in [wrangler.jsonc](cloudflare-scheduler/wrangler.jsonc) runs Cloudflare Cron heartbeats in dry-run mode while GitHub's native `2/5 * * * *` schedule remains active.
-- **Phase B (final cutover):** Only after dry-run verification, remove `schedule:` from [oracle-a1-retry.yml](.github/workflows/oracle-a1-retry.yml) and set `DISPATCH_ENABLED="true"` in Cloudflare. Full setup, KV creation, fine-grained PAT instructions, cutover, and rollback steps are in [cloudflare-scheduler/README.md](cloudflare-scheduler/README.md).
-
-Upload these project files to your GitHub repository (public or private). Under
-**Settings → Secrets and variables → Actions → New repository secret**, add:
-
-| Secret name | Value |
+| Command | Behavior |
 |---|---|
-| `OCI_USER_OCID` | `user` from your OCI API config |
-| `OCI_FINGERPRINT` | API signing key fingerprint |
-| `OCI_TENANCY_OCID` | `tenancy` from your OCI API config |
-| `OCI_PRIVATE_KEY` | Entire contents of the OCI API signing private PEM file |
-| `OCI_KEY_PASSPHRASE` | Only if your API PEM is encrypted; otherwise omit |
-| `RETRY_SUBNET_ID` | Public subnet OCID from your Mumbai VCN |
-| `RETRY_SSH_PUBLIC_KEY` | Entire one-line contents of `oracle-immich.pub` |
-| `OCI_IMAGE_ID` | Optional. Leave unset/empty to auto-discover Ubuntu 24.04 ARM image |
-| `SMTP_USERNAME` | Gmail address used for SMTP notifications |
-| `SMTP_APP_PASSWORD` | 16-character Google App Password (never your regular Google password) |
-| `NOTIFY_TO_EMAIL` | Recipient email address for the VM-ready notification |
-| `NOTIFY_FROM_EMAIL` | Optional. Sender address; defaults to `SMTP_USERNAME` if omitted |
+| `python retry_launch.py --once` | Runs one placement round across discovered availability domains and exits (default if neither `--check` nor `--loop` is passed). |
+| `python retry_launch.py --loop` | Retries continuously until an instance is created or already exists, sleeping `RETRY_INTERVAL_SECONDS` (default `180`s locally, minimum `60`s) ± `RETRY_JITTER_SECONDS` (`10`s default, `60`s floor). Stop with `Ctrl+C`. |
+| `python retry_launch.py --loop --max-runtime-seconds 180` | Runs the bounded retry loop for at most `180` seconds (`--max-runtime-seconds` requires `--loop` and rejects negative values). |
 
-Do not put any API private key, SSH private key, or SMTP password in source files, commits, workflow YAML, or
-repository variables. GitHub Actions Secrets are used for credentials.
+Local logs are written to stdout and a bounded rotating file (`oci_capacity_retry.log` by default, `1 MiB` × `3` backups, configurable via `RETRY_LOG_FILE`).
 
-The workflow runs every 5 minutes (`2/5 * * * *`, retrying every 60–70 seconds for up to 180 seconds per run) and can also be started manually from
-**Actions → Oracle A1 capacity retry (Mumbai) → Run workflow**. Scheduled workflows run from the
-repository's default branch and GitHub may delay scheduled jobs. If the repository is private,
-keep an eye on your GitHub Actions included-minute allowance.
+---
 
-### Reliability features & diagnostics
-- **Randomised retry jitter (`RETRY_JITTER_SECONDS`):** In GitHub Actions, `RETRY_INTERVAL_SECONDS=60` with `RETRY_JITTER_SECONDS=10` produces random delays between 60 and 70 seconds (enforcing a strict 60-second floor). We use 60–70 seconds rather than a 15-minute wait because each scheduled workflow run executes inside a 180-second bounded window every 5 minutes. Jitter improves request distribution across runs and avoids synchronized bursts, **but it does not create Oracle host capacity**. HTTP 429 rate-limit backoff and server `Retry-After` headers are never reduced by jitter.
-- **Ambiguous network-error reconciliation:** If `launch_instance` fails with a timeout or transient network error (`ConnectTimeout`, `RequestException`, etc.), the script logs that the outcome is uncertain and immediately queries OCI for `oci-a1-free-server`. If the VM already exists (`PROVISIONING`, `STARTING`, or `RUNNING`), it stops without launching a duplicate (and triggers notification if `RUNNING` with a public IP). Only if OCI confirms no instance exists is a controlled retry allowed after the wait delay.
-- **Public IP polling & notification:** When `oci-a1-free-server` is `RUNNING`, `get_public_ip()` performs bounded polling (`RETRY_IP_POLL_ATTEMPTS=3`, `RETRY_IP_POLL_DELAY_SECONDS=5`, respecting any remaining `--max-runtime-seconds` budget) to retrieve a verified IPv4 address. If no public IP is ready yet, it skips the email and lets the next scheduled run re-check.
-- **Pre-flight subnet checks:** Pre-flight validates subnet `AVAILABLE` state, confirms `prohibit_public_ip_on_vnic` is false, checks route table `AVAILABLE` state, and fails pre-flight if the route table is confirmed to lack a `0.0.0.0/0` Internet Gateway route (logging an explicit unverified warning if route-table API read permissions are denied).
-- **Inspecting logs & GitHub Step Summaries:** Locally, logs are written both to stdout and a size-bounded rotating file (`oci_capacity_retry.log`, configurable via `RETRY_LOG_FILE`, 1 MiB × 3 backups) without secrets. In GitHub Actions, each run posts a concise Markdown summary to `$GITHUB_STEP_SUMMARY` on the run page showing outcome, capacity status, lifecycle state, retry count, next scheduled run, and email notification status—without uploading extra workflow artifacts.
+## 3. GitHub Actions setup
 
-## 6. What counts as success?
+The workflow file [.github/workflows/oracle-a1-retry.yml](.github/workflows/oracle-a1-retry.yml) runs on `ubuntu-latest` with:
 
-The script logs the instance OCID and lifecycle state when OCI accepts the launch request.
-The VM may initially be `PROVISIONING`. Later scheduled runs check for the same display name;
-if it exists, they stop rather than creating another VM. Once it reaches `RUNNING`, the script
-prints its public IP when the VNIC details are available.
+- **Trigger:** `workflow_dispatch` with optional string input `trigger_source` (defaults to `manual`; Cloudflare passes `cloudflare-worker`).
+- **Concurrency:** `group: oracle-a1-mumbai-provisioner` with `cancel-in-progress: false` (prevents cancelling an in-flight launch).
+- **Job timeout:** `timeout-minutes: 10`.
+- **Execution command:** `python retry_launch.py --loop --max-runtime-seconds 180` with `RETRY_INTERVAL_SECONDS='60'`, `RETRY_JITTER_SECONDS='10'`, `RETRY_OCPUS='2'`, `RETRY_MEMORY_GB='12'`, `RETRY_BOOT_VOLUME_GB='50'`, `RETRY_IP_POLL_ATTEMPTS='3'`, `RETRY_IP_POLL_DELAY_SECONDS='5'`, `SMTP_HOST='smtp.gmail.com'`, and `SMTP_PORT='587'`. Because retryable outcomes (`NO_CAPACITY`, `RATE_LIMITED`, `RETRY_LATER`) exit with code `3`, GitHub Actions marks unprovisioned runs as failed (`conclusion: failure`) and only marks runs `success` when provisioning is accepted (`CREATED`) or confirmed (`EXISTS`).
 
-Connect from PowerShell using your private SSH key:
+### Required GitHub repository secrets
+
+Configure these under **Settings → Secrets and variables → Actions → Repository secrets** (never hardcode secret values in files or repository variables):
+
+| Secret Name | Requirement | Description |
+|---|---|---|
+| `OCI_USER_OCID` | **Mandatory** | `user` OCID from `~/.oci/config` |
+| `OCI_FINGERPRINT` | **Mandatory** | API signing key fingerprint |
+| `OCI_TENANCY_OCID` | **Mandatory** | `tenancy` OCID from `~/.oci/config` |
+| `OCI_PRIVATE_KEY` | **Mandatory** | Full PEM contents of the OCI API signing private key |
+| `OCI_KEY_PASSPHRASE` | Optional | Passphrase for an encrypted OCI API private key (omit if unencrypted) |
+| `RETRY_SUBNET_ID` | **Mandatory** | Mumbai public subnet OCID |
+| `RETRY_SSH_PUBLIC_KEY` | **Mandatory** | Single-line contents of `oracle-immich.pub` |
+| `OCI_IMAGE_ID` | Optional | Specific Mumbai ARM64 image OCID (leave unset to auto-discover Ubuntu 24.04) |
+| `SMTP_USERNAME` | **Mandatory** *(for email)* | Gmail address used for SMTP authentication |
+| `SMTP_APP_PASSWORD` | **Mandatory** *(for email)* | 16-character Google App Password (requires 2-Step Verification; not your account password) |
+| `NOTIFY_TO_EMAIL` | **Mandatory** *(for email)* | Recipient email address (comma-separated for multiple recipients) |
+| `NOTIFY_FROM_EMAIL` | Optional | Sender address (defaults to `SMTP_USERNAME` if omitted) |
+
+---
+
+## 4. Cloudflare Workers Cron setup
+
+For full scheduler internals, Free-plan quota breakdown, and rollback steps, see [cloudflare-scheduler/README.md](cloudflare-scheduler/README.md).
+
+### A. Wrangler installation & authentication
+From PowerShell inside `cloudflare-scheduler`:
 
 ```powershell
-ssh -i "$env:USERPROFILE\.ssh\oracle-immich" ubuntu@<PUBLIC_IP>
+cd cloudflare-scheduler
+npm install
+npx wrangler login
 ```
 
-## 7. Email notifications & deduplication
+*(Note: [cloudflare-scheduler/package.json](cloudflare-scheduler/package.json) includes `wrangler` in `devDependencies` with zero runtime dependencies; you can also invoke `npx wrangler` directly.)*
 
-### How email notifications work
-- On each scheduled run, if the target instance (`oci-a1-free-server`) already exists, `retry_launch.py` checks its lifecycle state.
-- When the instance is `PROVISIONING` (for example right after launch is accepted), **no email is sent**. Subsequent 5-minute runs re-check the instance.
-- Once the instance reaches `RUNNING` and has an assigned public IPv4 address, the script sends one email over TLS/STARTTLS (`smtp.gmail.com:587` by default) containing the instance details, public IP, ready-to-copy SSH commands, and a link to the OCI Compute Console.
-- If `SMTP_USERNAME`, `SMTP_APP_PASSWORD`, or `NOTIFY_TO_EMAIL` is not configured, notification sending is skipped cleanly without interrupting provisioning.
+### B. KV namespace & `wrangler.jsonc` configuration
+Create the Workers KV namespace and bind its returned ID as `SCHEDULER_STATE` in [cloudflare-scheduler/wrangler.jsonc](cloudflare-scheduler/wrangler.jsonc):
 
-### Notification deduplication
-- After the email is sent successfully, the script updates the OCI instance's freeform tags via `ComputeClient.update_instance` to add `email-notification-sent=true`, preserving all existing freeform tags (`purpose`, `managed-by`, and any custom tags) without modifying metadata or other fields.
-- On all future scheduled runs, `retry_launch.py` sees `email-notification-sent=true` and skips sending another email.
-- If sending the email fails (for example due to an SMTP error), the tag is **not** set, so the next scheduled run automatically retries sending the email.
+```powershell
+npx wrangler kv namespace create OCI_SCHEDULER_STATE
+```
 
-### Creating a Google App Password (Gmail)
-1. Enable **2-Step Verification** on your Google Account (Google requires 2-Step Verification before App Passwords can be created).
-2. Open **Google Account → Security → 2-Step Verification → App passwords** (or search `App passwords` in Google Account settings).
-3. Enter a name such as `OCI Mumbai Provisioner` and click **Create**.
-4. Copy the generated 16-character App Password (spaces can be removed). Never use your regular Google Account password.
+Verify the non-secret `vars` and Cron trigger in [cloudflare-scheduler/wrangler.jsonc](cloudflare-scheduler/wrangler.jsonc):
+- `name`: `"oci-a1-github-dispatcher"`
+- `workers_dev`: `false` (no public HTTP endpoint exposed)
+- `compatibility_flags`: `["fetch_redirect_error"]`
+- `triggers.crons`: `["*/5 * * * *"]` (one Cron trigger every 5 minutes UTC)
+- `vars`: `GITHUB_OWNER`, `GITHUB_REPO`, `GITHUB_WORKFLOW_FILE`, `GITHUB_REF`, `DISPATCH_ENABLED`, `STALE_RUN_THRESHOLD_MINUTES` (`"15"`), `STALE_WARNING_INTERVAL_MINUTES` (`"30"`), `UNCERTAIN_DISPATCH_COOLDOWN_MINUTES` (`"15"`), `API_BACKOFF_BASE_MINUTES` (`"5"`), `API_BACKOFF_MAX_MINUTES` (`"60"`), `HEARTBEAT_GAP_THRESHOLD_MINUTES` (`"7"`), `STATE_TTL_SECONDS` (`"2592000"`).
 
-### Adding SMTP secrets in GitHub
-In your repository, open **Settings → Secrets and variables → Actions → New repository secret** and add:
-- `SMTP_USERNAME`: your Gmail address
-- `SMTP_APP_PASSWORD`: the 16-character Google App Password
-- `NOTIFY_TO_EMAIL`: the destination email address
-- `NOTIFY_FROM_EMAIL` *(optional)*: sender address (defaults to `SMTP_USERNAME`)
+### C. `GITHUB_TOKEN` Worker secret
+Create a GitHub fine-grained Personal Access Token (owner: `Kritansh-Tank`, **Only select repositories** → `oci-mumbai-a1-retry`, repository permission **Actions: Read and write** only; no `Contents` or `Administration` access) and store it as a Wrangler secret:
 
-### Troubleshooting SMTP errors
-- **`SMTPAuthenticationError` (535 / Username and Password not accepted):** Confirm `SMTP_USERNAME` is your full Gmail address, `SMTP_APP_PASSWORD` is a Google App Password (not your account password), and 2-Step Verification is enabled on the account.
-- **Connection timeout or refused:** Verify `SMTP_HOST` is `smtp.gmail.com` and `SMTP_PORT` is `587` (STARTTLS) or `465` (SSL).
-- **Email not received:** Check the workflow run logs in GitHub Actions (**Actions** tab) for `Notification marker tag` or `Failed to send notification email` messages, and check your Spam folder. If the tag `email-notification-sent=true` is not yet on the OCI instance, the next 5-minute run will retry automatically.
+```powershell
+npx wrangler secret put GITHUB_TOKEN
+```
 
-## Configuration summary
+### D. Safe-mode verification, live dispatch & permanent success lock
+1. **Safe-mode verification:** With `"DISPATCH_ENABLED": "false"` in [cloudflare-scheduler/wrangler.jsonc](cloudflare-scheduler/wrangler.jsonc), `npx wrangler deploy` logs `scheduler_heartbeat` (`"mode": "dry_run"`, `"result": "success"`) without calling GitHub.
+2. **Live dispatch:** In [cloudflare-scheduler/wrangler.jsonc](cloudflare-scheduler/wrangler.jsonc), `"DISPATCH_ENABLED"` is currently `"true"` so deploying immediately enables live `workflow_dispatch` orchestration (`npx wrangler deploy`).
+3. **Permanent provisioning-success lock (`provisioning-complete`):** When Cloudflare observes its tracked workflow run finish with `conclusion: "success"` (which only happens on `CREATED` or `EXISTS`), it writes the key `provisioning-complete` in `SCHEDULER_STATE` **with no TTL**. Subsequent Cron invocations log `PROVISIONING_LOCK_ACTIVE` and return without calling GitHub. If reading the lock fails, the Worker fails closed without dispatching; if writing the lock fails, it retains `last_dispatched_workflow_run_id` so the next Cron trigger retries persisting the lock. Failed/retryable runs (`NO_CAPACITY`, `RATE_LIMITED`, `RETRY_LATER`) exit nonzero (`3`) and never create the lock.
+4. **Manual lock reset / recovery (if you delete or replace the VM):**
+   ```powershell
+   cd cloudflare-scheduler
+   npx wrangler kv key get "provisioning-complete" --binding SCHEDULER_STATE --remote
+   npx wrangler kv key delete "provisioning-complete" --binding SCHEDULER_STATE --remote
+   ```
+   *(Run `kv key delete` only after confirming the old `oci-a1-free-server` VM has been terminated in OCI if you intend to provision a fresh VM.)*
 
-| Setting | Default | Guardrail |
-|---|---:|---:|
-| Region | `ap-mumbai-1` | Must equal tenancy home region |
-| Shape | `VM.Standard.A1.Flex` | Fixed by script |
-| OCPU | 2 | Maximum 2 for this tenancy's known quota |
-| RAM | 12 GB | Maximum 12 GB for this tenancy's known quota |
-| Boot volume | 50 GB | Script hard maximum 200 GB |
-| Retry interval | 180 seconds (60–70s with jitter in GitHub Actions) | Minimum 60 seconds; `Retry-After` / exponential backoff on HTTP 429 |
-| Fault domains | Discovered from OCI | Script cycles all returned placements |
+---
 
-Before relying on any free-tier allocation, check the current OCI Console cost estimate and
-Always Free resource usage. The script intentionally does not request paid sizes, but it cannot
-protect against changes to Oracle's free-tier terms or account-specific quotas.
+## 5. Testing & deployment commands
 
-## Relevant Oracle documentation
+Run from the repository root and `cloudflare-scheduler/` (PowerShell):
 
-- [Python SDK — ComputeClient.launch_instance](https://docs.oracle.com/en-us/iaas/tools/python/latest/api/core/client/oci.core.ComputeClient.html)
-- [LaunchInstanceDetails and fault_domain](https://docs.oracle.com/en-us/iaas/tools/python/latest/api/core/models/oci.core.models.LaunchInstanceDetails.html)
-- [OCI Python SDK configuration](https://docs.oracle.com/en-us/iaas/tools/python/latest/configuration.html)
-- [Compute known issues: Out of host capacity](https://docs.oracle.com/en-us/iaas/Content/Compute/known-issues.htm)
-- [GitHub Actions scheduled workflows](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onschedule)
+```powershell
+# 1. Python syntax check & unit tests (from repo root)
+.\.venv\Scripts\python.exe -m py_compile retry_launch.py tests\test_retry_launch.py
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe retry_launch.py --check
+
+# 2. Cloudflare Worker unit tests & dry-run bundle check (from cloudflare-scheduler)
+cd cloudflare-scheduler
+npm test
+npx wrangler deploy --dry-run
+```
+
+Git commit and push (stage only intended project files; never stage `.env`, `.venv/`, `.dev.vars`, or `oci_free_vps.py`):
+
+```powershell
+git status --short
+git add README.md retry_launch.py .env.example .gitignore .github/workflows/oracle-a1-retry.yml tests/test_retry_launch.py cloudflare-scheduler
+git diff --cached --name-only
+git commit -m "Describe your change"
+git push origin main
+```
+
+Deploy the Cloudflare Worker after pushing workflow changes:
+
+```powershell
+cd cloudflare-scheduler
+npx wrangler deploy
+```
+
+---
+
+## 6. Email notifications & deduplication
+
+- **Trigger condition:** An email is sent only when `oci-a1-free-server` exists, its `lifecycle_state` is `RUNNING`, and `get_public_ip()` verifies an assigned public IPv4 address. `PROVISIONING` instances or `RUNNING` instances without a public IP do not trigger an email.
+- **Deduplication:** After SMTP delivery succeeds over `STARTTLS` (port `587`) or `SMTP_SSL` (port `465`), `retry_launch.py` calls `ComputeClient.update_instance` to add `email-notification-sent=true` to `freeform_tags` while preserving all existing freeform tags and instance metadata. Future runs skip sending another email. If SMTP fails, the tag is not added so the next run retries.
+- **Google App Password setup:** Enable **2-Step Verification** on your Google Account, open **Google Account → Security → 2-Step Verification → App passwords**, create a password (for example `OCI Mumbai Provisioner`), and store the 16-character password in `SMTP_APP_PASSWORD` (never your regular Google password).
+
+---
+
+## 7. Troubleshooting
+
+- **Oracle `Out of host capacity` (HTTP 500):** Expected physical capacity shortage in `ap-mumbai-1`. No configuration change is needed; the scheduler and `--loop` retries continue safely.
+- **OCI authentication failures (`401 / NotAuthenticated` or pre-flight exit `2`):** Re-check `OCI_USER_OCID`, `OCI_FINGERPRINT`, `OCI_TENANCY_OCID`, `OCI_PRIVATE_KEY` (full PEM), `OCI_KEY_PASSPHRASE`, and `region=ap-mumbai-1`. Auth errors exit immediately without entering the retry loop.
+- **OCI quota / limit errors (`A1 quota guard` or `LimitExceeded`):** Check existing `VM.Standard.A1.Flex` instances in Mumbai; total active usage plus requested `2` OCPU / `12` GB RAM cannot exceed this tenancy's `2` OCPU / `12` GB allowance.
+- **Subnet / route-table pre-flight errors:** Ensure `RETRY_SUBNET_ID` points to a Mumbai public subnet (`prohibit_public_ip_on_vnic=False`) with an `AVAILABLE` route table containing `0.0.0.0/0` → Internet Gateway.
+- **GitHub API errors & rate limits (Cloudflare Worker):**
+  - `401`: `GITHUB_TOKEN` is invalid, revoked, or expired; rotate via `npx wrangler secret put GITHUB_TOKEN` (`api_backoff_until` / `dispatch_backoff_until` ≥ 30 min).
+  - `403` / `429`: Either missing **Actions: Read and write** permission on `oci-mumbai-a1-retry` or rate limiting (`Retry-After` / `X-RateLimit-Reset` respected automatically).
+  - `404` / `422`: Check `GITHUB_OWNER`, `GITHUB_REPO`, `GITHUB_WORKFLOW_FILE`, `GITHUB_REF`, and `trigger_source` input in `wrangler.jsonc` / `oracle-a1-retry.yml`.
+  - `5xx` / `408`: Worker uses exponential backoff (`5m → 10m → 20m → 40m → 60m` + jitter) and preserves `uncertain_dispatch_until` (`15m`) for `POST` requests so it reconciles via `GET` before dispatching again.
+- **Worker KV & dispatch failures:** If `SCHEDULER_STATE` cannot be read or written before `POST` in live mode, the Worker fails closed (`aborted_kv_unavailable` / `aborted_pre_dispatch_kv_failure`) and skips dispatching. Check KV namespace ID in `cloudflare-scheduler/wrangler.jsonc` and Workers KV limits (`1,000` writes/day on Free plan).
+- **Stale queued GitHub runs:** If a run stays `queued` for `>= 15` minutes, the Worker logs `STALE_QUEUED_RUN` (throttled every `30` minutes) and never auto-cancels. Inspect the logged `html_url` and cancel manually only if confirmed stuck.
+- **SMTP errors:** `SMTPAuthenticationError` usually means a regular Google password was used instead of an App Password or 2-Step Verification is disabled; connection errors indicate blocked/incorrect `SMTP_HOST`/`SMTP_PORT`.
+- **SSH connectivity:** Once `RUNNING` with a public IPv4 address, connect using your local private key:
+  ```powershell
+  ssh -i "$env:USERPROFILE\.ssh\oracle-immich" ubuntu@<PUBLIC_IP>
+  ```
+  If SSH times out, verify the subnet's Internet Gateway route and Security List / NSG ingress rule for TCP port `22`.
+
+---
+
+## 8. Important limitations & future Immich setup
+
+- **Provisioning only (no automatic Immich setup):** This project only creates and reports the Oracle Cloud Ubuntu 24.04 ARM64 VM (`oci-a1-free-server`). Installing Docker, Docker Compose, and Immich must be performed manually after connecting via SSH (`ssh -i "$env:USERPROFILE\.ssh\oracle-immich" ubuntu@<PUBLIC_IP>`).
+- **Accepted launch (`CREATED`) vs `RUNNING` state:** An accepted Oracle launch request (`CREATED`, typically initially `PROVISIONING`) is not necessarily the same as the VM reaching `RUNNING` with a public IPv4 address. Because `CREATED` exits `0` and activates the permanent Cloudflare `provisioning-complete` lock, if the VM was still `PROVISIONING` when that run finished, wait ~2–3 minutes and either check the public IP in the OCI Compute Console or trigger one manual `workflow_dispatch` run in GitHub Actions to fetch the public IP and send the Gmail notification.
+- **`retry_launch.py` exit-code conventions:**
+  - `0` (`EXIT_SUCCESS`): `--check` passed, `CREATED`, or `EXISTS` (existing non-terminated/non-terminating `oci-a1-free-server` confirmed).
+  - `3` (`EXIT_RETRYABLE`): Retryable capacity/rate-limit/transient outcomes (`NO_CAPACITY`, `RATE_LIMITED`, `RETRY_LATER`) when `--once` finishes or `--loop --max-runtime-seconds` expires (including when `Retry-After`/rate-limit backoff exceeds the remaining runtime).
+  - `1` (`EXIT_ERROR`): Fatal non-capacity OCI `ServiceError` (e.g., auth or quota errors during launch).
+  - `2` (`EXIT_CONFIG_ERROR`): Configuration or pre-flight validation errors.
+  - `130` (`EXIT_INTERRUPTED`): `KeyboardInterrupt` (`Ctrl+C`).
+- **Permanent lock semantics:** `provisioning-complete` indicates Oracle instance launch acceptance or existing instance confirmation (not Immich installation). It stays active until manually deleted with `npx wrangler kv key delete "provisioning-complete" --binding SCHEDULER_STATE --remote`.
+- **Best-effort Cron & eventual KV consistency:** Cloudflare Cron Triggers are an independent best-effort scheduler (missed triggers are surfaced retroactively via `scheduler_gap_detected`), and Workers KV is eventually consistent. GitHub's workflow-run API and the workflow's `concurrency` group remain the authoritative duplicate-run guards.
+
+---
+
+## Relevant documentation
+
+- [Cloudflare Worker Scheduler Guide](cloudflare-scheduler/README.md)
+- [OCI Python SDK — `ComputeClient.launch_instance`](https://docs.oracle.com/en-us/iaas/tools/python/latest/api/core/client/oci.core.ComputeClient.html)
+- [`LaunchInstanceDetails` and `fault_domain`](https://docs.oracle.com/en-us/iaas/tools/python/latest/api/core/models/oci.core.models.LaunchInstanceDetails.html)
+- [OCI Python SDK Configuration](https://docs.oracle.com/en-us/iaas/tools/python/latest/configuration.html)
+- [OCI Compute Known Issues: Out of Host Capacity](https://docs.oracle.com/en-us/iaas/Content/Compute/known-issues.htm)
+- [GitHub Actions — Workflow Dispatch](https://docs.github.com/en/actions/using-workflows/events-that-trigger-workflows#workflow_dispatch)

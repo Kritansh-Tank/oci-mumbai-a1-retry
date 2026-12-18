@@ -2,6 +2,9 @@
   "name": "oci-a1-github-dispatcher",
   "main": "src/index.js",
   "compatibility_date": "2026-12-01",
+  "compatibility_flags": [
+    "fetch_redirect_error"
+  ],
   "workers_dev": false,
   "triggers": {
     "crons": [
@@ -22,7 +25,7 @@
     "GITHUB_REPO": "oci-mumbai-a1-retry",
     "GITHUB_WORKFLOW_FILE": "oracle-a1-retry.yml",
     "GITHUB_REF": "main",
-    "DISPATCH_ENABLED": "false",
+    "DISPATCH_ENABLED": "true",
     "STALE_RUN_THRESHOLD_MINUTES": "15",
     "STALE_WARNING_INTERVAL_MINUTES": "30",
     "UNCERTAIN_DISPATCH_COOLDOWN_MINUTES": "15",
