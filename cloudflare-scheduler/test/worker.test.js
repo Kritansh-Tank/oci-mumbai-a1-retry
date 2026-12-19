@@ -108,6 +108,8 @@ function baseEnv(kv, overrides = {}) {
     SCHEDULER_STATE: kv,
     GITHUB_OWNER: "Kritansh-Tank",
     GITHUB_REPO: "oci-mumbai-a1-retry",
+    GITHUB_REPO_ID: "1500802217",
+    GITHUB_WORKFLOW_ID: "458059435",
     GITHUB_WORKFLOW_FILE: "oracle-a1-retry.yml",
     GITHUB_REF: "main",
     DISPATCH_ENABLED: "true",
@@ -139,6 +141,9 @@ test("wrangler.jsonc configures */5 cron, workers_dev=false, a valid dispatch to
     wrangler.compatibility_flags.includes("fetch_redirect_error"),
     "fetch_redirect_error compatibility flag must be enabled",
   );
+  assert.equal(wrangler.vars.GITHUB_REPO_ID, "1500802217");
+  assert.equal(wrangler.vars.GITHUB_WORKFLOW_ID, "458059435");
+  assert.equal(wrangler.vars.GITHUB_WORKFLOW_FILE, "oracle-a1-retry.yml");
   assert.equal(wrangler.kv_namespaces[0].binding, "SCHEDULER_STATE");
 
   const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_DIR, "package.json"), "utf8"));
@@ -1359,4 +1364,199 @@ test("permanent provisioning lock: KV read failure and KV lock write failure fai
   assert.equal(postCalled, false);
   assert.equal(kvWriteFail.snapshot().last_dispatched_workflow_run_id, null);
   assert.equal(kvWriteFail.snapshot(PROVISIONING_LOCK_KEY).workflow_run_id, 902001);
+});
+
+for (const [label, canonicalPage2Url] of [
+  [
+    "canonical repository ID and numeric workflow ID",
+    "https://api.github.com/repositories/1500802217/actions/workflows/458059435/runs?branch=main&per_page=100&page=2",
+  ],
+  [
+    "canonical repository ID and workflow filename",
+    "https://api.github.com/repositories/1500802217/actions/workflows/oracle-a1-retry.yml/runs?branch=main&per_page=100&page=2",
+  ],
+]) {
+  test(`pagination accepts GitHub ${label} Link URL and detects page-2 active run`, async () => {
+    const kv = createMemoryKv();
+    const logger = createMemoryLogger();
+    const urls = [];
+    let postCalled = false;
+
+    const res = await runScheduler(
+      { cron: "*/5 * * * *", scheduledTime: DEFAULT_NOW },
+      baseEnv(kv),
+      {
+        fetch: async (url, init) => {
+          urls.push({ url, method: init.method });
+          if (init.method === "POST") {
+            postCalled = true;
+            return makeResponse(200, { workflow_run_id: 1 });
+          }
+          if (url === canonicalPage2Url) {
+            return makeResponse(200, {
+              workflow_runs: [
+                {
+                  id: 903001,
+                  head_branch: "main",
+                  status: "in_progress",
+                  event: "workflow_dispatch",
+                  created_at: "2026-12-19T12:55:00.000Z",
+                  html_url: "https://github.com/Kritansh-Tank/oci-mumbai-a1-retry/actions/runs/903001",
+                },
+              ],
+            });
+          }
+          return makeResponse(
+            200,
+            {
+              workflow_runs: [
+                { id: 903000, head_branch: "main", status: "completed", conclusion: "failure" },
+              ],
+            },
+            { Link: `<${canonicalPage2Url}>; rel="next"` }
+          );
+        },
+        now: () => DEFAULT_NOW,
+        logger,
+      }
+    );
+
+    assert.equal(res.action, "skipped_active_run");
+    assert.equal(res.run_id, 903001);
+    assert.equal(postCalled, false);
+    assert.equal(urls.length, 2);
+    assert.ok(urls[0].url.includes("/actions/workflows/458059435/runs?"));
+    assert.equal(urls[1].url, canonicalPage2Url);
+  });
+}
+
+for (const [label, unsafeUrl] of [
+  [
+    "wrong numeric workflow ID",
+    "https://api.github.com/repositories/1500802217/actions/workflows/999999999/runs?branch=main&per_page=100&page=2",
+  ],
+  [
+    "wrong numeric repository ID",
+    "https://api.github.com/repositories/999999999/actions/workflows/458059435/runs?branch=main&per_page=100&page=2",
+  ],
+  [
+    "extra path segment after runs",
+    "https://api.github.com/repositories/1500802217/actions/workflows/458059435/runs/extra?branch=main&per_page=100&page=2",
+  ],
+  [
+    "unexpected query parameter",
+    "https://api.github.com/repositories/1500802217/actions/workflows/458059435/runs?branch=main&per_page=100&page=2&actor=attacker",
+  ],
+  [
+    "mismatched branch query parameter",
+    "https://api.github.com/repositories/1500802217/actions/workflows/458059435/runs?branch=other&per_page=100&page=2",
+  ],
+  [
+    "excessive per_page query parameter",
+    "https://api.github.com/repositories/1500802217/actions/workflows/458059435/runs?branch=main&per_page=500&page=2",
+  ],
+  [
+    "invalid page=0 query parameter",
+    "https://api.github.com/repositories/1500802217/actions/workflows/458059435/runs?branch=main&per_page=100&page=0",
+  ],
+  [
+    "duplicate query parameter",
+    "https://api.github.com/repositories/1500802217/actions/workflows/458059435/runs?branch=main&page=2&page=3",
+  ],
+]) {
+  test(`pagination security rejects ${label} and fails closed`, async () => {
+    const kv = createMemoryKv();
+    const logger = createMemoryLogger();
+    const calls = [];
+
+    const res = await runScheduler(
+      { cron: "*/5 * * * *", scheduledTime: DEFAULT_NOW },
+      baseEnv(kv),
+      {
+        fetch: async (url, init) => {
+          calls.push({ url, method: init.method });
+          return makeResponse(200, { workflow_runs: [] }, { Link: `<${unsafeUrl}>; rel="next"` });
+        },
+        now: () => DEFAULT_NOW,
+        random: () => 0,
+        logger,
+      }
+    );
+
+    assert.equal(res.action, "run_list_unsafe_pagination");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].method, "GET");
+    assert.equal(kv.snapshot().last_error_code, "GITHUB_LIST_UNSAFE_PAGINATION_URL");
+    assert.equal(kv.snapshot().consecutive_api_failures, 1);
+    assert.ok(kv.snapshot().api_backoff_until);
+  });
+}
+
+test("expired pagination API backoff recovers cleanly, uses numeric workflow ID, and resumes dispatch", async () => {
+  const backoffExpiryMs = Date.parse("2026-12-19T12:51:04.773Z");
+  const recoveryNowMs = Date.parse("2026-12-19T12:55:14.000Z");
+  const kv = createMemoryKv({
+    last_heartbeat_at: "2026-12-19T12:40:14.805Z",
+    last_observed_workflow_run_id: 50425085970,
+    last_workflow_conclusion: "failure",
+    consecutive_api_failures: 13,
+    last_error_code: "GITHUB_LIST_UNSAFE_PAGINATION_URL",
+    last_error_at: "2026-12-19T11:50:14.973Z",
+    api_backoff_until: new Date(backoffExpiryMs).toISOString(),
+    dispatch_backoff_until: null,
+    uncertain_dispatch_until: null,
+  });
+  const logger = createMemoryLogger();
+  const requests = [];
+  const page2Url =
+    "https://api.github.com/repositories/1500802217/actions/workflows/458059435/runs?branch=main&per_page=100&page=2";
+
+  const res = await runScheduler(
+    { cron: "*/5 * * * *", scheduledTime: recoveryNowMs },
+    baseEnv(kv),
+    {
+      fetch: async (url, init) => {
+        requests.push({ url, method: init.method });
+        if (init.method === "POST") {
+          return makeResponse(200, {
+            workflow_run_id: 504300001,
+            run_url: "https://api.github.com/repos/Kritansh-Tank/oci-mumbai-a1-retry/actions/runs/504300001",
+            html_url: "https://github.com/Kritansh-Tank/oci-mumbai-a1-retry/actions/runs/504300001",
+          });
+        }
+        if (url === page2Url) {
+          return makeResponse(200, {
+            workflow_runs: [
+              { id: 504100000, head_branch: "main", status: "completed", conclusion: "failure" },
+            ],
+          });
+        }
+        return makeResponse(
+          200,
+          {
+            workflow_runs: [
+              { id: 50425085970, head_branch: "main", status: "completed", conclusion: "failure" },
+            ],
+          },
+          { Link: `<${page2Url}>; rel="next"` }
+        );
+      },
+      now: () => recoveryNowMs,
+      logger,
+    }
+  );
+
+  assert.equal(res.action, "dispatched");
+  assert.equal(res.run_id, 504300001);
+  assert.equal(requests.length, 3);
+  assert.ok(requests[0].url.includes("/actions/workflows/458059435/runs?branch=main&per_page=100"));
+  assert.equal(requests[1].url, page2Url);
+  assert.ok(requests[2].url.endsWith("/actions/workflows/458059435/dispatches"));
+
+  const finalState = kv.snapshot();
+  assert.equal(finalState.consecutive_api_failures, 0);
+  assert.equal(finalState.api_backoff_until, null);
+  assert.equal(finalState.last_error_code, null);
+  assert.equal(finalState.last_dispatched_workflow_run_id, 504300001);
+  assert.equal(kv.snapshot(PROVISIONING_LOCK_KEY), null);
 });

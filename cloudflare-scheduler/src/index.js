@@ -52,11 +52,31 @@ function parsePositiveInt(value, fallback) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+function parseOptionalNumericId(value, defaultValue = "") {
+  const raw = String(value ?? defaultValue).trim();
+  if (!raw) return "";
+  return /^\d+$/.test(raw) ? raw : "";
+}
+
 function getConfig(env) {
+  const owner = String(env.GITHUB_OWNER || "Kritansh-Tank").trim();
+  const repo = String(env.GITHUB_REPO || "oci-mumbai-a1-retry").trim();
+  const workflowFile = String(env.GITHUB_WORKFLOW_FILE || "oracle-a1-retry.yml").trim();
+  const defaultRepoId =
+    owner === "Kritansh-Tank" && repo === "oci-mumbai-a1-retry" ? "1500802217" : "";
+  const defaultWorkflowId =
+    owner === "Kritansh-Tank" &&
+    repo === "oci-mumbai-a1-retry" &&
+    workflowFile === "oracle-a1-retry.yml"
+      ? "458059435"
+      : "";
+
   return {
-    owner: String(env.GITHUB_OWNER || "Kritansh-Tank").trim(),
-    repo: String(env.GITHUB_REPO || "oci-mumbai-a1-retry").trim(),
-    workflowFile: String(env.GITHUB_WORKFLOW_FILE || "oracle-a1-retry.yml").trim(),
+    owner,
+    repo,
+    repoId: parseOptionalNumericId(env.GITHUB_REPO_ID, defaultRepoId),
+    workflowId: parseOptionalNumericId(env.GITHUB_WORKFLOW_ID, defaultWorkflowId),
+    workflowFile,
     ref: String(env.GITHUB_REF || "main").trim(),
     dispatchEnabled: String(env.DISPATCH_ENABLED ?? "false").trim().toLowerCase() === "true",
     staleRunThresholdMinutes: parsePositiveInt(env.STALE_RUN_THRESHOLD_MINUTES, 15),
@@ -72,6 +92,33 @@ function getConfig(env) {
     requestTimeoutMs: parsePositiveInt(env.GITHUB_REQUEST_TIMEOUT_MS, DEFAULT_TIMEOUT_MS),
     maxRunListPages: Math.min(10, parsePositiveInt(env.MAX_RUN_LIST_PAGES, DEFAULT_MAX_RUN_LIST_PAGES)),
   };
+}
+
+function getAllowedPaginationPaths(config) {
+  const repoPrefixes = [
+    `/repos/${encodeURIComponent(config.owner)}/${encodeURIComponent(config.repo)}`,
+  ];
+  const repoId = parseOptionalNumericId(config.repoId);
+  if (repoId) {
+    repoPrefixes.push(`/repositories/${repoId}`);
+  }
+
+  const workflowIdentifiers = [];
+  if (config.workflowFile) {
+    workflowIdentifiers.push(encodeURIComponent(config.workflowFile));
+  }
+  const workflowId = parseOptionalNumericId(config.workflowId);
+  if (workflowId && !workflowIdentifiers.includes(workflowId)) {
+    workflowIdentifiers.push(workflowId);
+  }
+
+  const paths = new Set();
+  for (const prefix of repoPrefixes) {
+    for (const wf of workflowIdentifiers) {
+      paths.add(`${prefix}/actions/workflows/${wf}/runs`);
+    }
+  }
+  return paths;
 }
 
 export function validateGitHubPaginationUrl(rawUrl, config) {
@@ -101,11 +148,37 @@ export function validateGitHubPaginationUrl(rawUrl, config) {
     return { valid: false, url: null, reason: "Pagination URL must not contain a fragment" };
   }
 
-  const expectedPath = `/repos/${encodeURIComponent(config.owner)}/${encodeURIComponent(
-    config.repo
-  )}/actions/workflows/${encodeURIComponent(config.workflowFile)}/runs`;
-  if (parsed.pathname !== expectedPath) {
+  const allowedPaths = getAllowedPaginationPaths(config);
+  if (!allowedPaths.has(parsed.pathname)) {
     return { valid: false, url: null, reason: "Pagination URL path does not match expected workflow runs path" };
+  }
+
+  const seenKeys = new Set();
+  for (const [key] of parsed.searchParams.entries()) {
+    if (seenKeys.has(key)) {
+      return { valid: false, url: null, reason: `Duplicate pagination query parameter: ${key}` };
+    }
+    seenKeys.add(key);
+    if (key !== "branch" && key !== "per_page" && key !== "page") {
+      return { valid: false, url: null, reason: `Unexpected pagination query parameter: ${key}` };
+    }
+  }
+
+  const branchParam = parsed.searchParams.get("branch");
+  if (branchParam !== config.ref) {
+    return { valid: false, url: null, reason: "Pagination URL branch parameter does not match configured ref" };
+  }
+
+  const perPageParam = parsed.searchParams.get("per_page");
+  if (perPageParam !== null) {
+    if (!/^[1-9]\d*$/.test(perPageParam) || Number.parseInt(perPageParam, 10) > 100) {
+      return { valid: false, url: null, reason: "Invalid pagination per_page parameter" };
+    }
+  }
+
+  const pageParam = parsed.searchParams.get("page");
+  if (!pageParam || !/^[1-9]\d*$/.test(pageParam)) {
+    return { valid: false, url: null, reason: "Pagination URL missing valid positive page parameter" };
   }
 
   return { valid: true, url: parsed.href, reason: null };
@@ -694,6 +767,7 @@ export async function runScheduler(controller, env, deps = {}) {
           workflow_run_id: trackedRun.id,
           run_url: trackedRun.url || `${baseRepoUrl}/actions/runs/${trackedRun.id}`,
           html_url: trackedRun.html_url || null,
+          workflow_id: config.workflowId || null,
           workflow_file: config.workflowFile,
           ref: config.ref,
           note: "Oracle Always Free A1.Flex provisioning succeeded (launch accepted or existing instance confirmed). Does not indicate Immich is installed.",
@@ -767,8 +841,9 @@ export async function runScheduler(controller, env, deps = {}) {
   }
 
   // Step 7: Query GitHub for recent workflow runs on target branch with bounded, validated Link pagination
+  const workflowIdentifier = config.workflowId || config.workflowFile;
   let nextUrl = `${baseRepoUrl}/actions/workflows/${encodeURIComponent(
-    config.workflowFile
+    workflowIdentifier
   )}/runs?branch=${encodeURIComponent(config.ref)}&per_page=100`;
   const branchRuns = [];
   let activeRun = null;
@@ -1020,7 +1095,7 @@ export async function runScheduler(controller, env, deps = {}) {
 
   // Step 11: Dispatch workflow via GitHub REST API
   const dispatchUrl = `${baseRepoUrl}/actions/workflows/${encodeURIComponent(
-    config.workflowFile
+    workflowIdentifier
   )}/dispatches`;
 
   let dispatchResp;

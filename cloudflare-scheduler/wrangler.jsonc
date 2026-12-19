@@ -23,6 +23,8 @@
   "vars": {
     "GITHUB_OWNER": "Kritansh-Tank",
     "GITHUB_REPO": "oci-mumbai-a1-retry",
+    "GITHUB_REPO_ID": "1500802217",
+    "GITHUB_WORKFLOW_ID": "458059435",
     "GITHUB_WORKFLOW_FILE": "oracle-a1-retry.yml",
     "GITHUB_REF": "main",
     "DISPATCH_ENABLED": "true",
